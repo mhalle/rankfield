@@ -31,44 +31,62 @@ hu = np.ascontiguousarray(hu[sl])
 origin = tuple(b[0] * s for b, s in zip(box, sp))           # array-frame mm (z, y, x)
 
 SUB = "sub" in variant          # v2sub_hybrid: sub-voxel SDFs from the continuous logits
-if variant.startswith("v2"):
-    o = H.v2_fields(hu, body[sl], sp, subvoxel=SUB)
-    if variant.endswith("sdf"):
-        # logits ARE the sub-voxel SDFs (mm / 2): the margin is linear in distance near
-        # every surface, so its gradient (sdfview's shading normal) is well defined
-        S = o["sdf_sub"]; L = S / 2.0
-        del o
-        win = L.argmax(0)
-    else:
-        L = o["mrf"] if variant.endswith("mrf") else o["hybrid"]
-        del o
-        win = L.argmax(0)
-        S = H.subvoxel_sdf_stack(L, sp, narrow=6.0) if SUB else H.sdf_stack(win, K, sp)
+import os
+CACHE = Path("/home/user/hu_exp/cache") / f"{name}.{variant}.npz"
+if CACHE.exists():
+    _c = np.load(CACHE); L, win, own = _c["L"], _c["win"], _c["own"]
 else:
-    hs = ndi.gaussian_filter(hu, (0.0, 0.7, 0.7))
-    sig = H.noise_sigma(hs)
-    L = H.hu_logits(hs, sig)
-    if variant != "hu_smooth":
-        L = H.edge_temper(L, hs, sig, sp)
-        L = H.mrf(L, beta=2.0, iters=3)
-    win = L.argmax(0)
-    S = H.sdf_stack(win, K, sp)
-    if variant == "hybrid":
-        L = L + H.smooth_sdf(S, sp, 1.5) / 2.0
+    if variant.startswith("v2"):
+        o = H.v2_fields(hu, body[sl], sp, subvoxel=SUB)
+        if variant.endswith("sdf"):
+            # logits ARE the sub-voxel SDFs (mm / 2): the margin is linear in distance near
+            # every surface, so its gradient (sdfview's shading normal) is well defined
+            S = o["sdf_sub"]; L = S / 2.0
+            del o
+            win = L.argmax(0)
+        else:
+            L = o["mrf"] if variant.endswith("mrf") else o["hybrid"]
+            del o
+            win = L.argmax(0)
+            S = H.subvoxel_sdf_stack(L, sp, narrow=6.0) if SUB else H.sdf_stack(win, K, sp)
+    else:
+        hs = ndi.gaussian_filter(hu, (0.0, 0.7, 0.7))
+        sig = H.noise_sigma(hs)
+        L = H.hu_logits(hs, sig)
+        if variant != "hu_smooth":
+            L = H.edge_temper(L, hs, sig, sp)
+            L = H.mrf(L, beta=2.0, iters=3)
         win = L.argmax(0)
         S = H.sdf_stack(win, K, sp)
-own = np.abs(np.take_along_axis(S, win[None].astype(np.int64), 0)[0])
-del S
+        if variant == "hybrid":
+            L = L + H.smooth_sdf(S, sp, 1.5) / 2.0
+            win = L.argmax(0)
+            S = H.sdf_stack(win, K, sp)
+    own = np.abs(np.take_along_axis(S, win[None].astype(np.int64), 0)[0])
+    del S
+    CACHE.parent.mkdir(exist_ok=True)
+    np.savez(CACHE, L=L, win=win, own=own)
 
-import os
 CLIP = float(os.environ.get("RF_CLIP", "8"))
+ROLL = os.environ.get("RF_ROLLOFF", "")
+if ROLL:
+    # smooth saturating map into the clip, on winner-relative logits (softmax is shift
+    # invariant): monotone, so ranks and zero crossings are kept; no hard kink at the clip
+    Lr = L - L.max(0, keepdims=True)
+    if ROLL == "tanh":
+        L = CLIP * np.tanh(Lr / CLIP)
+    elif ROLL.startswith("ease"):
+        a = CLIP / 2.0; R = a + 2 * (CLIP - a)          # linear to clip/2, C1 quadratic to clip at R
+        x = np.abs(Lr); y = np.where(x <= a, x, np.where(x >= R, CLIP, a + (x - a) - (x - a) ** 2 / (2 * (R - a))))
+        L = -y
+    L = L.astype(np.float32)
 code = rf.encode(torch.from_numpy(np.ascontiguousarray(L)), depth=6, clip=CLIP, gap_range=max(64.0, CLIP))
 code.labels = list(range(1, K + 1))
 # geometry: array axes (z, y, x); duckn/LPS wants world vectors. Use z->S, y->P, x->L.
 dirs = ((0.0, 0.0, sp[0]), (0.0, sp[1], 0.0), (sp[2], 0.0, 0.0))
 org = (origin[2], origin[1], origin[0])
 code.geometry = rf.Geometry(shape=hu.shape, directions=dirs, origin=org)
-store = outd / (f"{name}.{variant}.duckn" if CLIP == 8 else f"{name}.{variant}_c{CLIP:g}.duckn")
+store = outd / (f"{name}.{variant}" + ("" if CLIP == 8 else f"_c{CLIP:g}") + (f"_{ROLL}" if ROLL else "") + ".duckn")
 if store.exists(): shutil.rmtree(store)
 rf.store.write_parts(store, [rf.Part(code, name=f"hu_{variant}")], centering="cell")
 
