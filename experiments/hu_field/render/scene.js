@@ -44,4 +44,4 @@ if (P.fieldFloor !== undefined && v.fieldMaterial) {
   if (dens !== undefined) v.fieldMaterial.setFloat("density", dens);
 }
 dbg.invalidate(6000);
-return { field: !!v.fieldMode, opts: [...document.querySelectorAll('select')].map(s=>[...s.options].map(o=>o.value+':'+o.text).join('|')), cutpos: v.cutFraction, mid, image: !!v.image, cut: v.cutOn, labels: [...document.querySelectorAll("label")].map(l => l.textContent.trim()).slice(0, 30) };
+return { fcut: v.fieldMaterial && JSON.stringify([v.fieldMaterial._vectors3?.cutNormal, v.fieldMaterial._floats?.cutOffset]), cutOn: v.cutOn, field: !!v.fieldMode, opts: [...document.querySelectorAll('select')].map(s=>[...s.options].map(o=>o.value+':'+o.text).join('|')), cutpos: v.cutFraction, mid, image: !!v.image, cut: v.cutOn, labels: [...document.querySelectorAll("label")].map(l => l.textContent.trim()).slice(0, 30) };

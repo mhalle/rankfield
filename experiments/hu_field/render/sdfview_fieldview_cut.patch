@@ -1,0 +1,58 @@
+diff --git a/src/margin-renderer.js b/src/margin-renderer.js
+index 2276dc3..1b36165 100644
+--- a/src/margin-renderer.js
++++ b/src/margin-renderer.js
+@@ -1089,7 +1089,7 @@ function ensureFieldMaterial() {
+         "volumeMin", "volumeMax", "worldToTexture", "clipLogits",
+         "pixelPerDepth", "minStepMm", "maxStepMm", "bandLogits",
+         "density", "surfaceBoost", "floorLogits",
+-        "brightness", "channel"],
++        "brightness", "channel", "cutNormal", "cutOffset"],
+       samplers: ["fieldTexture"],
+     });
+   // Culling is switched per frame by whether the eye is inside the box — see
+@@ -1124,6 +1124,7 @@ function refreshFieldUniforms() {
+   m.setFloat("maxStepMm", step / 4);
+   // Just above the clip floor: below it the field is flat by construction.
+   m.setFloat("floorLogits", -view.field.clip * 0.985);
++  refreshCut();
+   m.setFloat("bandLogits", view.fieldBandLogits);
+   // `density` is what one CONTOUR contributes, but what a reader wants to set
+   // is how opaque the whole stack comes out — and those differ by the number
+@@ -1223,6 +1224,9 @@ function refreshCut(bounds) {
+     new BABYLON.Vector3(...(view.cutOn ? n : [0, 0, 0])));
+   // dot(n, p) >= offset is kept, so a flipped normal keeps the other side.
+   view.material.setFloat("cutOffset", n[a] * at);
++  // the field view takes the same plane, so a slab of the field can be read
++  view.fieldMaterial?.setVector3("cutNormal", new BABYLON.Vector3(...(view.cutOn ? n : [0, 0, 0])));
++  view.fieldMaterial?.setFloat("cutOffset", n[a] * at);
+   invalidate();
+ }
+ 
+diff --git a/src/shaders/field.fragment.glsl b/src/shaders/field.fragment.glsl
+index f5dabf1..2515f2a 100644
+--- a/src/shaders/field.fragment.glsl
++++ b/src/shaders/field.fragment.glsl
+@@ -38,6 +38,8 @@ uniform float density;         // overall opacity
+ uniform float surfaceBoost;    // extra weight on the zero level set
+ uniform float floorLogits;     // below this the field is flat, so skip it
+ uniform float brightness;
++uniform vec3 cutNormal;          // field-view cut plane, zero disables (keeps dot(n,p) >= cutOffset)
++uniform float cutOffset;
+ 
+ varying vec3 vWorldPos;
+ 
+@@ -68,6 +70,13 @@ void main() {
+ 
+     vec2 tb = intersectAABB(ro, rd, volumeMin, volumeMax);
+     tb.x = max(tb.x, 0.0);
++    if (dot(cutNormal, cutNormal) > 0.5) {
++        float along = dot(cutNormal, rd);
++        float toPlane = cutOffset - dot(cutNormal, ro);
++        if (abs(along) < 1e-6) { if (toPlane > 0.0) discard; }
++        else if (along > 0.0) tb.x = max(tb.x, toPlane / along);
++        else tb.y = min(tb.y, toPlane / along);
++    }
+     if (tb.x >= tb.y) discard;
+ 
+     // NO jitter. A density renderer dithers its start to trade banding for

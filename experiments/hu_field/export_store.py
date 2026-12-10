@@ -67,7 +67,7 @@ else:
     CACHE.parent.mkdir(exist_ok=True)
     np.savez(CACHE, L=L, win=win, own=own)
 
-CLIP = float(os.environ.get("RF_CLIP", "8"))
+CLIP = float(os.environ.get("RF_CLIP", "24"))   # default 24: smooth field view out to the floor (see README)
 ROLL = os.environ.get("RF_ROLLOFF", "")
 if ROLL:
     # smooth saturating map into the clip, on winner-relative logits (softmax is shift
