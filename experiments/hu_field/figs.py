@@ -89,11 +89,11 @@ x = np.arange(len(runs)); w = 0.09
 for j, k in enumerate(keys):
     vals = [r["variants"][k]["store_bytes"] / r["baseline"]["hu_int16_zstd"] for r in runs]
     ax.bar(x + (j - 3) * w, vals, w * 0.85, color=CAT[j], label=k)
-ax.axhline(1, color=INK, lw=0.8); ax.text(len(runs) - 0.5, 1.03, "= HU int16 + zstd", color=INK2, ha="right", fontsize=7)
+ax.axhline(1, color=INK, lw=0.8, label="1.0 = int16 HU, zstd-9")
 ax.set_xticks(x, [short[r["name"]] for r in runs], rotation=15)
 ax.set_ylabel("store size / compressed HU")
 ax.set_title("rankfield store (zarr, zstd-9) relative to the CT it came from")
-ax.legend(frameon=False, ncol=7, fontsize=7, loc="upper left")
+ax.legend(frameon=False, ncol=4, fontsize=7, loc="upper left"); ax.set_ylim(0, 4.8)
 fig.savefig(figd / "storage.png"); plt.close(fig)
 
 # 4. SDF quantization (pooled) and HU-implied distance vs true distance
@@ -159,3 +159,23 @@ for r in runs:
 
 json.dump(dict(peaks=peaks, dist_corr=rho), open(figd / "derived.json", "w"), indent=1)
 print("figs ok", rho)
+
+# 6. summary table (CSV) for the report
+import csv
+with open(figd / "summary.csv", "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["scan", "kernel", "contrast", "sigma_raw", "sigma_smooth", "amb_raw", "amb_smooth", "amb_mrf", "amb_sdf", "amb_hybrid",
+                "hu_zstd_MB", "store_raw_MB", "store_smooth_MB", "store_sdf_MB", "store_hybrid_MB", "label_zstd_MB",
+                "soft_meanHU", "fat_peak", "soft_peak", "lung_peak", "contrast_frac", "hier_agree", "lvl1_from_leaves_sign", "sdf_union_sign_min"])
+    for r in runs:
+        v = r["variants"]; pk = peaks[r["name"]]
+        w.writerow([short[r["name"]], r["meta"]["kernel"], r["meta"]["contrast"] or "-", round(r["sigma_raw"]), round(r["sigma_smooth"]),
+                    *[round(100 * v[k]["amb_body"], 1) for k in ("hu_raw", "hu_smooth", "hu_mrf", "sdf", "hybrid")],
+                    round(r["baseline"]["hu_int16_zstd"] / 1e6, 1),
+                    *[round(v[k]["store_bytes"] / 1e6, 1) for k in ("hu_raw", "hu_smooth", "sdf", "hybrid")],
+                    round(v["hybrid"]["label_zstd"] / 1e6, 2),
+                    round(v["hu_smooth"]["class_meanhu"]["soft"]), pk["fat"], pk["soft"], pk["lung"],
+                    round(100 * v["hu_smooth"]["class_frac"]["contrast"], 1), round(100 * r["hier"]["agree_flat"], 2),
+                    round(100 * r["hier"]["groups_from_leaves_vs_level1"]["sign_agree"], 3),
+                    round(100 * min(x["sign_agree"] for x in r["sdf_group_check"].values()), 3)])
+print(open(figd / "summary.csv").read())
