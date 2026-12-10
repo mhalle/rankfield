@@ -28,5 +28,15 @@ for (const [name, frac] of Object.entries(P.sliders || {})) {
   const inp = lab && (lab.querySelector("input[type=range]") || lab.parentElement.querySelector("input[type=range]"));
   if (inp) { inp.value = String(Number(inp.min||0) + frac * (Number(inp.max||1) - Number(inp.min||0))); inp.dispatchEvent(new Event("input")); inp.dispatchEvent(new Event("change")); }
 }
+for (const [txt, on] of Object.entries(P.checks || {})) {
+  const lab = [...document.querySelectorAll("label")].find(l => l.textContent.trim().toLowerCase().startsWith(txt));
+  const box = lab && lab.querySelector("input[type=checkbox]");
+  if (box && box.checked !== on) { box.click(); await sleep(1500); }
+}
+if (P.fieldChannel !== undefined) {
+  const sel = [...document.querySelectorAll("select")].find(s => s.style.display !== "none" && [...s.options].length > 1 && !/^[xyz]$/.test(s.options[0].text));
+  if (sel) { sel.value = String(P.fieldChannel); sel.dispatchEvent(new Event("change")); }
+}
+for (let i = 0; i < 40 && P.checks && P.checks["field view"] && !v.field; i++) await sleep(500);
 dbg.invalidate(6000);
-return { cutpos: v.cutFraction, mid, image: !!v.image, cut: v.cutOn, labels: [...document.querySelectorAll("label")].map(l => l.textContent.trim()).slice(0, 30) };
+return { field: !!v.fieldMode, opts: [...document.querySelectorAll('select')].map(s=>[...s.options].map(o=>o.value+':'+o.text).join('|')), cutpos: v.cutFraction, mid, image: !!v.image, cut: v.cutOn, labels: [...document.querySelectorAll("label")].map(l => l.textContent.trim()).slice(0, 30) };

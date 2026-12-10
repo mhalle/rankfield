@@ -30,12 +30,20 @@ sl = tuple(slice(a, b) for a, b in box)
 hu = np.ascontiguousarray(hu[sl])
 origin = tuple(b[0] * s for b, s in zip(box, sp))           # array-frame mm (z, y, x)
 
+SUB = "sub" in variant          # v2sub_hybrid: sub-voxel SDFs from the continuous logits
 if variant.startswith("v2"):
-    o = H.v2_fields(hu, body[sl], sp)
-    L = o["hybrid"] if variant == "v2_hybrid" else o["mrf"]
-    del o
-    win = L.argmax(0)
-    S = H.sdf_stack(win, K, sp)
+    o = H.v2_fields(hu, body[sl], sp, subvoxel=SUB)
+    if variant.endswith("sdf"):
+        # logits ARE the sub-voxel SDFs (mm / 2): the margin is linear in distance near
+        # every surface, so its gradient (sdfview's shading normal) is well defined
+        S = o["sdf_sub"]; L = S / 2.0
+        del o
+        win = L.argmax(0)
+    else:
+        L = o["mrf"] if variant.endswith("mrf") else o["hybrid"]
+        del o
+        win = L.argmax(0)
+        S = H.subvoxel_sdf_stack(L, sp, narrow=6.0) if SUB else H.sdf_stack(win, K, sp)
 else:
     hs = ndi.gaussian_filter(hu, (0.0, 0.7, 0.7))
     sig = H.noise_sigma(hs)

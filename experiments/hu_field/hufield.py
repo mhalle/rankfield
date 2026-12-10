@@ -105,6 +105,45 @@ def sdf_stack(labels: np.ndarray, K: int, spacing) -> np.ndarray:
     return out
 
 
+def class_phi(L: np.ndarray, c: int) -> np.ndarray:
+    """Continuous level-set function of class c: its logit minus the best rival's.
+    Positive inside c, zero on the decision surface, and (near a two-band edge) linear in
+    HU, so its zero crossing is the HU isosurface at the band edge, not a voxel face."""
+    rest = np.delete(L, c, axis=0).max(0)
+    return (L[c] - rest).astype(np.float64)
+
+
+def subvoxel_sdf(phi: np.ndarray, spacing, narrow: float | None = None) -> np.ndarray:
+    """Signed distance (mm, positive inside) to the zero level set of a continuous phi,
+    with the surface placed by linear interpolation of phi between voxel centres (fast
+    marching), instead of at the half-voxel face of a binary mask."""
+    import skfmm
+    if phi.min() > 0:
+        return np.full(phi.shape, INF, np.float32)
+    if phi.max() <= 0:
+        return None
+    dx = tuple(float(s) for s in spacing)
+    d = skfmm.distance(phi, dx=dx, narrow=narrow) if narrow else skfmm.distance(phi, dx=dx)
+    if np.ma.isMaskedArray(d):
+        far = (narrow or 0) + max(dx)
+        d = np.where(d.mask, np.sign(phi) * far, d.data)
+    return d.astype(np.float32)
+
+
+def subvoxel_sdf_stack(L: np.ndarray, spacing, narrow: float | None = None) -> np.ndarray:
+    """(K, Z, Y, X) sub-voxel SDFs from the logits themselves (no argmax, no binary EDT)."""
+    K = L.shape[0]
+    far = -float(np.linalg.norm(np.array(L.shape[1:]) * np.array(spacing)))
+    out = np.empty(L.shape, np.float32)
+    import time
+    for c in range(K):
+        t0 = time.time()
+        d = subvoxel_sdf(class_phi(L, c), spacing, narrow)
+        print(f"  subvoxel sdf class {c}: {time.time() - t0:.1f} s", flush=True)
+        out[c] = far if d is None else d
+    return out
+
+
 def smooth_sdf(S: np.ndarray, spacing, mm: float) -> np.ndarray:
     """Gaussian-smooth each SDF (full precision). Removes islands thinner than ~mm."""
     sig = [mm / s for s in spacing]
@@ -288,7 +327,7 @@ def thin_fraction(labels: np.ndarray, c: int) -> float:
     return float((m & ~ndi.binary_opening(m)).sum() / n)
 
 
-def v2_fields(hu: np.ndarray, body: np.ndarray, spacing, pv_strength=6.0, with_hybrid=True):
+def v2_fields(hu: np.ndarray, body: np.ndarray, spacing, pv_strength=6.0, with_hybrid=True, subvoxel=False):
     """Round-2 pipeline, full float: calibrated bands -> noise-scaled logits -> edge temper
     -> partial-volume endpoint prior -> class-weighted MRF; then the hybrid adds per-class
     smoothed SDFs (3 mm for fat/fluid/soft, 1.5 mm otherwise)."""
@@ -310,6 +349,9 @@ def v2_fields(hu: np.ndarray, body: np.ndarray, spacing, pv_strength=6.0, with_h
     L = mrf_weighted(L, BETAS_V2, 5)
     out = dict(hs=hs, sigma=sig, peaks=pk, calib=info, bands=bands, mrf=L, pv_weight=ends[3])
     if with_hybrid:
-        S = sdf_stack(L.argmax(0), len(bands), spacing)
+        # narrow band of 16 mm: SDF/2 saturates the store's 8-logit clip there anyway
+        S = subvoxel_sdf_stack(L, spacing, narrow=16.0) if subvoxel else sdf_stack(L.argmax(0), len(bands), spacing)
+        if subvoxel:
+            out["sdf_sub"] = S
         out["hybrid"] = L + smooth_sdf_per_class(S, spacing, SMOOTH_MM_V2) / 2.0
     return out
