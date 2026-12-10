@@ -60,13 +60,15 @@ else:
 own = np.abs(np.take_along_axis(S, win[None].astype(np.int64), 0)[0])
 del S
 
-code = rf.encode(torch.from_numpy(np.ascontiguousarray(L)), depth=6)
+import os
+CLIP = float(os.environ.get("RF_CLIP", "8"))
+code = rf.encode(torch.from_numpy(np.ascontiguousarray(L)), depth=6, clip=CLIP, gap_range=max(64.0, CLIP))
 code.labels = list(range(1, K + 1))
 # geometry: array axes (z, y, x); duckn/LPS wants world vectors. Use z->S, y->P, x->L.
 dirs = ((0.0, 0.0, sp[0]), (0.0, sp[1], 0.0), (sp[2], 0.0, 0.0))
 org = (origin[2], origin[1], origin[0])
 code.geometry = rf.Geometry(shape=hu.shape, directions=dirs, origin=org)
-store = outd / f"{name}.{variant}.duckn"
+store = outd / (f"{name}.{variant}.duckn" if CLIP == 8 else f"{name}.{variant}_c{CLIP:g}.duckn")
 if store.exists(): shutil.rmtree(store)
 rf.store.write_parts(store, [rf.Part(code, name=f"hu_{variant}")], centering="cell")
 

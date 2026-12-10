@@ -38,5 +38,10 @@ if (P.fieldChannel !== undefined) {
   if (sel) { sel.value = String(P.fieldChannel); sel.dispatchEvent(new Event("change")); }
 }
 for (let i = 0; i < 40 && P.checks && P.checks["field view"] && !v.field; i++) await sleep(500);
+if (P.fieldFloor !== undefined && v.fieldMaterial) {
+  const dens = P.fieldDensity;
+  v.fieldMaterial.setFloat("floorLogits", P.fieldFloor);
+  if (dens !== undefined) v.fieldMaterial.setFloat("density", dens);
+}
 dbg.invalidate(6000);
 return { field: !!v.fieldMode, opts: [...document.querySelectorAll('select')].map(s=>[...s.options].map(o=>o.value+':'+o.text).join('|')), cutpos: v.cutFraction, mid, image: !!v.image, cut: v.cutOn, labels: [...document.querySelectorAll("label")].map(l => l.textContent.trim()).slice(0, 30) };
