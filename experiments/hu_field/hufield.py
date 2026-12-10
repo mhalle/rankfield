@@ -157,3 +157,159 @@ def hier_logits(hu: np.ndarray, sigma: float):
 
 def group_index():
     return [[NAMES.index(n) for n in m] for m in GROUPS.values()]
+
+
+# ---- round 2: per-scan calibration, partial-volume endpoints, class-weighted prior -------
+REF_PEAKS = {"fat": -100.0, "soft": 40.0}
+
+
+def fit_peaks(hu: np.ndarray, body: np.ndarray, step: int = 2) -> dict:
+    """Peaks of the body histogram, from a strongly smoothed copy (the BONE kernel's noise
+    widens every peak, so peaks are found where the noise is averaged away). Returns HU of
+    air, lung, fat and soft peaks; None for a peak with too little mass to trust."""
+    sm = ndi.gaussian_filter(hu[::step].astype(np.float32), (0.5, 1.5, 1.5))
+    b = body[::step]
+    edges = np.arange(-1100, 400, 5.0)
+    c = edges[:-1] + 2.5
+    hb, _ = np.histogram(sm[b], edges)
+    ho, _ = np.histogram(sm[~b], edges)
+    hb = ndi.gaussian_filter1d(hb.astype(float), 2); ho = ndi.gaussian_filter1d(ho.astype(float), 2)
+    n = hb.sum()
+    out = {}
+    for name, lo, hi, h, minfrac in [("air", -1060, -955, ho, 0.0), ("lung", -950, -500, hb, 0.02),
+                                    ("fat", -180, -40, hb, 0.02), ("soft", 10, 100, hb, 0.02)]:
+        sel = (c > lo) & (c < hi)
+        if h[sel].sum() <= minfrac * (n if h is hb else h.sum()) or h[sel].max() == 0:
+            out[name] = None; continue
+        i = np.argmax(h[sel]); cc = c[sel]; hh = h[sel]
+        if i == 0 or i == len(hh) - 1:      # a slope into the window, not a peak inside it
+            out[name] = None; continue
+        # sub-bin: parabola through the peak and its neighbours
+        if 0 < i < len(hh) - 1:
+            d = hh[i - 1] - 2 * hh[i] + hh[i + 1]
+            off = 0.5 * (hh[i - 1] - hh[i + 1]) / d if d != 0 else 0
+        else:
+            off = 0
+        out[name] = float(cc[i] + off * 5)
+    return out
+
+
+def calibrated_bands(peaks: dict):
+    """Bands moved to this scan. Soft tissue and denser: an affine map fixed by the fat and
+    soft-tissue peaks (scale clamped to 0.85..1.15) carries the reference edges onto this
+    scan's HU. Air/lung: the edge sits at the midpoint between the air and lung peaks when
+    both are found, else -950. Returns (bands, info)."""
+    f, s = peaks.get("fat"), peaks.get("soft")
+    if f is not None and s is not None and s - f > 60:
+        a = float(np.clip((s - f) / (REF_PEAKS["soft"] - REF_PEAKS["fat"]), 0.85, 1.15))
+        b = s - a * REF_PEAKS["soft"]
+    elif f is not None:
+        a, b = 1.0, float(np.clip(f - REF_PEAKS["fat"], -30, 30))   # fat alone: shift only
+    else:
+        a, b = 1.0, 0.0
+    m = lambda v: v if abs(v) >= INF else a * v + b
+    air_lung = -950.0
+    if peaks.get("air") is not None and peaks.get("lung") is not None:
+        air_lung = float(np.clip(0.5 * (peaks["air"] + peaks["lung"]), -990, -880))
+    bands = []
+    for name, lo, hi in BANDS:
+        lo2, hi2 = m(lo), m(hi)
+        if name == "air": hi2 = air_lung
+        if name == "lung": lo2 = air_lung
+        bands.append((name, lo2, hi2))
+    return bands, dict(scale=a, offset=b, air_lung=air_lung)
+
+
+def band_of(h, bands):
+    """Index of the band whose interval is nearest to each HU (ties -> first)."""
+    d = np.stack([band_distance(h, lo, hi) for _, lo, hi in bands])
+    return d.argmin(0)
+
+
+def pv_endpoints(hs: np.ndarray, sigma: float, bands, size=(3, 5, 5), k_lo=6.0, k_hi=10.0):
+    """Partial-volume model. In a neighbourhood whose HU range is far beyond noise, a voxel
+    between the local min and max is read as a blend of the two ends: its plausible classes
+    are the bands of the ends, not whatever band its mixed value lands in. Returns the
+    per-voxel end classes, the blend fraction f toward the max, and the edge weight w in
+    [0, 1] (0 where the range is within noise)."""
+    # the ends come from a further-smoothed copy: the min of 75 noisy voxels is a noise
+    # excursion (lung read as air beside every vessel), not the far side of an edge
+    hz = ndi.gaussian_filter(hs, (0.5, 1.0, 1.0))
+    lo = ndi.minimum_filter(hz, size=size)
+    hi = ndi.maximum_filter(hz, size=size)
+    R = hi - lo
+    w = np.clip((R - k_lo * sigma) / ((k_hi - k_lo) * sigma), 0, 1).astype(np.float32)
+    f = np.clip((hs - lo) / np.maximum(R, 1e-3), 0, 1).astype(np.float32)
+    return band_of(lo, bands), band_of(hi, bands), f, w
+
+
+def pv_logits(L: np.ndarray, ends, strength: float = 6.0) -> np.ndarray:
+    """Add the endpoint prior: every class that is neither end loses up to `strength`
+    logits where the edge weight is 1; the nearer end (by blend fraction) gains a little."""
+    cmin, cmax, f, w = ends
+    K = L.shape[0]
+    for c in range(K):
+        p = np.where(cmin == c, 1 - f, 0) + np.where(cmax == c, f, 0)
+        p = np.minimum(p + (cmin == c) * (cmax == c), 1)  # both ends the same class
+        endpoint = (cmin == c) | (cmax == c)
+        L[c] += w * strength * np.where(endpoint, 0.5 * (p - 0.5), -1.0).astype(np.float32)
+    return L
+
+
+def mrf_weighted(logits: np.ndarray, betas, iters: int = 5) -> np.ndarray:
+    """Mean-field Potts with a per-class coupling: a class with a larger beta is pulled
+    harder toward its neighbourhood (soft tissue, fat, fluid get the strong prior)."""
+    import torch
+    l0 = torch.from_numpy(logits)
+    b = torch.tensor(betas, dtype=torch.float32)[:, None, None, None]
+    l = l0.clone()
+    for _ in range(iters):
+        q = torch.softmax(l, 0)
+        avg = torch.nn.functional.avg_pool3d(q[None], 3, stride=1, padding=1, count_include_pad=False)[0]
+        l = l0 + b * avg
+    return l.numpy()
+
+
+SOFTISH = ("fat", "fluid", "soft")
+BETAS_V2 = [4.0 if n in SOFTISH else 2.0 for n in NAMES]
+SMOOTH_MM_V2 = [3.0 if n in SOFTISH else 1.5 for n in NAMES]
+
+
+def smooth_sdf_per_class(S: np.ndarray, spacing, mm_per_class) -> np.ndarray:
+    return np.stack([ndi.gaussian_filter(s, [mm / sp for sp in spacing]) for s, mm in zip(S, mm_per_class)])
+
+
+def thin_fraction(labels: np.ndarray, c: int) -> float:
+    """Share of class c's voxels that a one-voxel 3D opening removes: shells and rims."""
+    m = labels == c
+    n = m.sum()
+    if n == 0:
+        return 0.0
+    return float((m & ~ndi.binary_opening(m)).sum() / n)
+
+
+def v2_fields(hu: np.ndarray, body: np.ndarray, spacing, pv_strength=6.0, with_hybrid=True):
+    """Round-2 pipeline, full float: calibrated bands -> noise-scaled logits -> edge temper
+    -> partial-volume endpoint prior -> class-weighted MRF; then the hybrid adds per-class
+    smoothed SDFs (3 mm for fat/fluid/soft, 1.5 mm otherwise)."""
+    hs = ndi.gaussian_filter(hu, (0.0, 0.7, 0.7))
+    sig = noise_sigma(hs)
+    pk = fit_peaks(hu, body)
+    bands, info = calibrated_bands(pk)
+    L = hu_logits(hs, sig, bands)
+    L = edge_temper(L, hs, sig, spacing)
+    ends = pv_endpoints(hs, sig, bands)
+    L = pv_logits(L, ends, pv_strength)
+    # outside the body (largest connected component, holes filled) is air: removes the table,
+    # the field-of-view ring and the lung-band rim on the skin's outer side
+    L[NAMES.index("air")] += np.where(body, 0.0, 12.0).astype(np.float32)
+    # lung parenchyma never touches the skin: lung-band voxels within 4 mm of the body's
+    # outside are the skin's partial-volume rim (the shell that hid everything in round 1)
+    skin = ndi.distance_transform_edt(body, sampling=spacing) < 4.0
+    L[NAMES.index("lung")] -= np.where(skin, 10.0, 0.0).astype(np.float32)
+    L = mrf_weighted(L, BETAS_V2, 5)
+    out = dict(hs=hs, sigma=sig, peaks=pk, calib=info, bands=bands, mrf=L, pv_weight=ends[3])
+    if with_hybrid:
+        S = sdf_stack(L.argmax(0), len(bands), spacing)
+        out["hybrid"] = L + smooth_sdf_per_class(S, spacing, SMOOTH_MM_V2) / 2.0
+    return out

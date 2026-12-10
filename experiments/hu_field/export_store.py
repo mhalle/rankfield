@@ -30,18 +30,25 @@ sl = tuple(slice(a, b) for a, b in box)
 hu = np.ascontiguousarray(hu[sl])
 origin = tuple(b[0] * s for b, s in zip(box, sp))           # array-frame mm (z, y, x)
 
-hs = ndi.gaussian_filter(hu, (0.0, 0.7, 0.7))
-sig = H.noise_sigma(hs)
-L = H.hu_logits(hs, sig)
-if variant != "hu_smooth":
-    L = H.edge_temper(L, hs, sig, sp)
-    L = H.mrf(L, beta=2.0, iters=3)
-win = L.argmax(0)
-S = H.sdf_stack(win, K, sp)
-if variant == "hybrid":
-    L = L + H.smooth_sdf(S, sp, 1.5) / 2.0
+if variant.startswith("v2"):
+    o = H.v2_fields(hu, body[sl], sp)
+    L = o["hybrid"] if variant == "v2_hybrid" else o["mrf"]
+    del o
     win = L.argmax(0)
     S = H.sdf_stack(win, K, sp)
+else:
+    hs = ndi.gaussian_filter(hu, (0.0, 0.7, 0.7))
+    sig = H.noise_sigma(hs)
+    L = H.hu_logits(hs, sig)
+    if variant != "hu_smooth":
+        L = H.edge_temper(L, hs, sig, sp)
+        L = H.mrf(L, beta=2.0, iters=3)
+    win = L.argmax(0)
+    S = H.sdf_stack(win, K, sp)
+    if variant == "hybrid":
+        L = L + H.smooth_sdf(S, sp, 1.5) / 2.0
+        win = L.argmax(0)
+        S = H.sdf_stack(win, K, sp)
 own = np.abs(np.take_along_axis(S, win[None].astype(np.int64), 0)[0])
 del S
 
