@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.12 - 2026-12-21
+
 - **Streaming encode: `Encoder` and `RegionEncoder`.** `put` the logits a plane `(K, Y, X)` or a
   slab at a time in z order, then `close`: each slab is encoded on the logits' device once the
   plane after it has arrived (the shell rule needs only that plane's winners), and only the
