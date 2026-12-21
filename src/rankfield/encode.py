@@ -30,6 +30,7 @@ where a boundary is decided, stays at a few thousandths of a logit.
 """
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 
 import numpy as np
@@ -233,64 +234,247 @@ def encode(logits: torch.Tensor, *, depth: int = DEFAULT_DEPTH, clip: float = CL
     ``tail_temperatures`` are the softmax temperatures the dropped mass is measured at, each
     positive; the default ``(1.0,)`` writes the single ``tail`` plane of format 0.3, and any
     other temperature is written to ``tails`` beside it.
+
+    The whole volume through :class:`Encoder`, which takes the same logits a plane or a slab
+    at a time - what a predictor that never holds the volume hands over.
     """
     lg_all = _check(logits)
-    K = int(lg_all.shape[0])
-    N = max(1, min(int(depth), K))
-    Z, Y, X = (int(v) for v in lg_all.shape[1:])
-    if keep not in ("shell", "clip"):
-        raise ValueError(f"keep must be 'shell' or 'clip'; got {keep!r}")
-    if keep == "clip" and curve == "uniform" and float(gap_range) != float(clip):
-        raise ValueError("with keep='clip' the uniform range is the clip")
-    exhaustive = N >= K
-    rdt = rank_dtype(K)
-    meta = {"version": FORMAT_VERSION, "mode": "ranked", "classes": K, "depth": N,
-            "clip": float(clip), "gap_unit": GAP_UNIT, "gap_curve": curve,
-            "gap_range": float(gap_range), "gap_origin": float(gap_origin), "keep": keep,
-            "rank_dtype": np.dtype(rdt).name, "support_max": SUPPORT_MAX, "rank_sentinel": 0,
-            "exhaustive": bool(exhaustive), "shape": [Z, Y, X]}
-    ranks = np.empty((N, Z, Y, X), rdt)
-    support = np.empty((N - 1, Z, Y, X), np.uint8) if N > 1 else np.empty((0, Z, Y, X), np.uint8)
-    temps = [float(t) for t in tail_temperatures]
-    if any(not t > 0 for t in temps):
-        raise ValueError(f"tail_temperatures must be positive, got {temps}")
-    tail = None if (exhaustive or not with_tail or 1.0 not in temps) else np.empty((Z, Y, X), np.uint16)
-    # format 0.4: the dropped mass at OTHER temperatures too - what a distillation at T
-    # needs and cannot recover from the kept classes (at T=4 a torso store drops 3.4 % of
-    # the mass on average, a third of its voxels over 1 %)
-    tails = ({} if (exhaustive or not with_tail) else
-             {t: np.empty((Z, Y, X), np.uint16) for t in temps if t != 1.0})
-    max_tail = 0.0
-    max_tails = {t: 0.0 for t in tails}
-    n_tails = (tail is not None) + len(tails)
-    slab = _slab_and_budget(slab, memory_budget,
-                            lambda budget: choose_slab((Z, Y, X), K, N, n_tails, budget))
-    # The offset that puts every shell class under every other class. A CONSTANT of the
-    # format, not a property of the data: the key's gaps are clamped at the range first, so
-    # nothing beyond it can inflate the offset. Two earlier offsets could not do this. 1e6
-    # sits where float32 steps by 0.0625, and the logits' own range let one outlying voxel
-    # push the offset back up there - either way gaps under the step collapsed into a tie
-    # that the depth cut broke by class index, and the winner itself could be the entry it
-    # dropped. Here the step is ~8e-6 logits whatever the data, and the winner is pinned
-    # below every key by -inf, so no step can reach it.
-    big = float(gap_range) + 1.0
-    fused = _fused_select(lg_all, keep, N)
-    for z0 in range(0, Z, slab):
-        z1 = min(z0 + slab, Z)
-        lg = lg_all[:, z0:z1].float()
+    enc = Encoder(depth=depth, clip=clip, keep=keep, curve=curve, gap_range=gap_range,
+                  gap_origin=gap_origin, slab=slab, memory_budget=memory_budget, with_tail=with_tail,
+                  tail_temperatures=tail_temperatures, planes=int(lg_all.shape[1]))
+    enc.put(lg_all)
+    return enc.close()
+
+
+# planes assumed when sizing a slab for a stream of unknown length (the slab is the most
+# planes the budget allows, so this only caps it)
+_UNBOUNDED_PLANES = 1 << 30
+
+
+class _Planes:
+    """One output array, ``(*lead, Z, Y, X)``, written a slab at a time: preallocated when the
+    plane count is known, else gathered and joined once at the end."""
+
+    def __init__(self, lead: tuple, dtype, planes: int | None, Y: int, X: int):
+        self.lead, self.dtype, self.Y, self.X = tuple(lead), dtype, Y, X
+        self.arr = None if planes is None else np.empty((*self.lead, planes, Y, X), dtype)
+        self.parts = []
+
+    def write(self, z0: int, block: np.ndarray) -> None:
+        if self.arr is not None:
+            self.arr[..., z0:z0 + block.shape[-3], :, :] = block
+        else:
+            self.parts.append(block)
+
+    def result(self, Z: int) -> np.ndarray:
+        if self.arr is not None:
+            return self.arr
+        if not self.parts:
+            return np.empty((*self.lead, Z, self.Y, self.X), self.dtype)
+        return np.concatenate(self.parts, axis=len(self.lead))
+
+
+class _Stream:
+    """Logits in z order, a plane ``(K, Y, X)`` or a block ``(K, n, Y, X)`` at a time, encoded a
+    slab at a time as soon as a slab is final. The subclasses say what a slab needs."""
+
+    def __init__(self, slab, memory_budget, planes):
+        _slab_and_budget(slab, memory_budget, lambda budget: 1)      # refuse a bad value now
+        if planes is not None and (int(planes) != planes or int(planes) < 0):
+            raise ValueError(f"planes must be a non-negative integer, got {planes!r}")
+        self._slab, self._budget = slab, memory_budget
+        self.planes = None if planes is None else int(planes)
+        self._chunks: deque = deque()        # (K, n, Y, X) tensors put and not yet encoded, in order
+        self._n = 0                          # planes in _chunks
+        self._z = 0                          # planes encoded
+        self.received = 0                    # planes put
+        self._shape = None                   # (K, Y, X), from the first put
+        self._closed = False
+
+    def put(self, logits: torch.Tensor) -> None:
+        """Append the next plane ``(K, Y, X)`` or planes ``(K, n, Y, X)`` along z.
+
+        The encoder keeps a reference, not a copy, until the planes are encoded - at most a
+        slab and one plane later - so the caller must not write into them before then."""
+        if self._closed:
+            raise RuntimeError("this encoder is closed")
+        if not isinstance(logits, torch.Tensor):
+            raise TypeError(f"logits must be a torch.Tensor; got {type(logits).__name__}")
+        if not logits.dtype.is_floating_point:
+            raise TypeError(f"logits must be floating point; got {logits.dtype}")
+        if logits.ndim == 3:
+            logits = logits[:, None]
+        elif logits.ndim != 4:
+            raise ValueError(f"put takes a plane (K, Y, X) or planes (K, n, Y, X); got shape "
+                             f"{tuple(logits.shape)}")
+        K, n, Y, X = (int(v) for v in logits.shape)
+        if self._shape is None:
+            self._shape = (K, Y, X)
+            self._start(K, Y, X, logits.device)
+        elif (K, Y, X) != self._shape:
+            raise ValueError(f"every plane must be {self._shape} (K, Y, X); got {(K, Y, X)}")
+        if self.planes is not None and self.received + n > self.planes:
+            raise ValueError(f"more planes than the {self.planes} announced")
+        if n:
+            self._chunks.append(logits.detach())
+            self._n += n
+            self.received += n
+        self._drain(final=False)
+
+    def close(self) -> RankField:
+        """Encode what is left and return the field."""
+        if self._closed:
+            raise RuntimeError("this encoder is closed")
+        if self._shape is None:
+            raise ValueError("no logits were put, so the classes and the plane size are unknown")
+        if self.planes is not None and self.received != self.planes:
+            raise ValueError(f"{self.received} planes put of the {self.planes} announced")
+        self._drain(final=True)
+        self._closed = True
+        self._chunks.clear()
+        return self._result()
+
+    def _take(self, n: int) -> torch.Tensor:
+        """The next ``n`` planes, ``(K, n, Y, X)``: a view when one put holds them all."""
+        first = self._chunks[0]
+        if first.shape[1] >= n:
+            block = first[:, :n]
+            if first.shape[1] > n:
+                self._chunks[0] = first[:, n:]
+            else:
+                self._chunks.popleft()
+        else:
+            parts, need = [], n
+            while need:
+                c = self._chunks[0]
+                k = min(need, int(c.shape[1]))
+                parts.append(c[:, :k])
+                if k == c.shape[1]:
+                    self._chunks.popleft()
+                else:
+                    self._chunks[0] = c[:, k:]
+                need -= k
+            block = torch.cat(parts, 1)
+        self._n -= n
+        return block
+
+    def _next_plane(self):
+        """The plane after the ones taken, ``(K, Y, X)``, or None if it has not been put."""
+        return self._chunks[0][:, 0] if self._chunks else None
+
+    def _start(self, K, Y, X, device): raise NotImplementedError
+
+    def _drain(self, final: bool): raise NotImplementedError
+
+    def _result(self) -> RankField: raise NotImplementedError
+
+
+class Encoder(_Stream):
+    """:func:`encode`, fed in z order: ``put`` a plane ``(K, Y, X)`` or a block of planes, then
+    ``close`` for the :class:`RankField`. The bytes and the meta are :func:`encode`'s on the
+    whole volume - which is this, with the volume put at once.
+
+    Each slab is encoded on the logits' own device as soon as the plane after it has arrived:
+    the shell rule looks at the winners of the 26 neighbors, so a slab's last plane needs the
+    next plane's winners (only its argmax; its logits are encoded with its own slab), and
+    the first plane the previous plane's, which the encoder keeps. Only the compact planes go
+    to the host. ``planes``, if known, lets the output be allocated once; the slab is sized by
+    ``memory_budget`` as :func:`encode`'s, and the planes held while a slab fills (at most a
+    slab and one plane, the caller's own tensors) are outside that budget.
+    """
+
+    def __init__(self, *, depth: int = DEFAULT_DEPTH, clip: float = CLIP, keep: str = "shell",
+                 curve: str = "log", gap_range: float = GAP_RANGE, gap_origin: float = GAP_ORIGIN,
+                 slab: int | None = None, memory_budget: int | None = None, with_tail: bool = True,
+                 tail_temperatures: Sequence[float] = (1.0,), planes: int | None = None):
+        if keep not in ("shell", "clip"):
+            raise ValueError(f"keep must be 'shell' or 'clip'; got {keep!r}")
+        if keep == "clip" and curve == "uniform" and float(gap_range) != float(clip):
+            raise ValueError("with keep='clip' the uniform range is the clip")
+        temps = [float(t) for t in tail_temperatures]
+        if any(not t > 0 for t in temps):
+            raise ValueError(f"tail_temperatures must be positive, got {temps}")
+        self.depth, self.clip, self.keep, self.curve = int(depth), float(clip), keep, curve
+        self.gap_range, self.gap_origin = float(gap_range), float(gap_origin)
+        self.with_tail, self.temps = bool(with_tail), temps
+        super().__init__(slab, memory_budget, planes)
+
+    def _start(self, K, Y, X, device):
+        N = max(1, min(self.depth, K))
+        exhaustive = N >= K
+        rdt = rank_dtype(K)
+        self.K, self.N, self.exhaustive = K, N, exhaustive
+        self.meta = {"version": FORMAT_VERSION, "mode": "ranked", "classes": K, "depth": N,
+                     "clip": self.clip, "gap_unit": GAP_UNIT, "gap_curve": self.curve,
+                     "gap_range": self.gap_range, "gap_origin": self.gap_origin, "keep": self.keep,
+                     "rank_dtype": np.dtype(rdt).name, "support_max": SUPPORT_MAX, "rank_sentinel": 0,
+                     "exhaustive": bool(exhaustive), "shape": None}
+        P = self.planes
+        self._ranks = _Planes((N,), rdt, P, Y, X)
+        self._support = _Planes((N - 1 if N > 1 else 0,), np.uint8, P, Y, X)
+        self._tail = (None if (exhaustive or not self.with_tail or 1.0 not in self.temps)
+                      else _Planes((), np.uint16, P, Y, X))
+        # format 0.4: the dropped mass at OTHER temperatures too - what a distillation at T
+        # needs and cannot recover from the kept classes (at T=4 a torso store drops 3.4 % of
+        # the mass on average, a third of its voxels over 1 %)
+        self._tails = ({} if (exhaustive or not self.with_tail) else
+                       {t: _Planes((), np.uint16, P, Y, X) for t in self.temps if t != 1.0})
+        self._max_tail = 0.0
+        self._max_tails = {t: 0.0 for t in self._tails}
+        n_tails = (self._tail is not None) + len(self._tails)
+        Z = P if P is not None else _UNBOUNDED_PLANES
+        self.slab = _slab_and_budget(self._slab, self._budget,
+                                     lambda budget: choose_slab((Z, Y, X), K, N, n_tails, budget))
+        # The offset that puts every shell class under every other class. A CONSTANT of the
+        # format, not a property of the data: the key's gaps are clamped at the range first, so
+        # nothing beyond it can inflate the offset. Two earlier offsets could not do this. 1e6
+        # sits where float32 steps by 0.0625, and the logits' own range let one outlying voxel
+        # push the offset back up there - either way gaps under the step collapsed into a tie
+        # that the depth cut broke by class index, and the winner itself could be the entry it
+        # dropped. Here the step is ~8e-6 logits whatever the data, and the winner is pinned
+        # below every key by -inf, so no step can reach it.
+        self._big = self.gap_range + 1.0
+        self._fused = _fused_select(device, self.keep, N)
+        self._prev_win = None                # the last encoded plane's winners: the next slab's halo
+
+    def _drain(self, final: bool):
+        # the shell rule needs the plane after a slab; the clip rule looks at no neighbor
+        ahead = 1 if self.keep == "shell" else 0
+        while self._n >= self.slab + ahead or (final and self._n):
+            block = self._take(min(self.slab, self._n))
+            self._slab_of(block, self._next_plane())
+
+    def _slab_of(self, block: torch.Tensor, after):
+        """Encode ``block`` (K, zs, Y, X), the planes ``[self._z, self._z + zs)``; ``after`` is the
+        plane that follows it, or None at the end of the volume."""
+        K, N, exhaustive, meta = self.K, self.N, self.exhaustive, self.meta
+        z0, zs = self._z, int(block.shape[1])
+        tail, tails = self._tail, self._tails
+
+        def winners():
+            """The slab's winner map with its halo planes, and whether the first is halo."""
+            parts = [] if self._prev_win is None else [self._prev_win[None]]
+            parts.append(block.float().argmax(0))
+            if after is not None:
+                parts.append(after.float().argmax(0)[None])
+            return torch.cat(parts, 0), int(self._prev_win is not None)
+
+        lg = block.float()
         top0, win = lg.max(0, keepdim=True)     # the winner's index comes free with its value
         gaps = top0 - lg                                        # (K, zs, Y, X) >= 0
         del lg, top0            # (K, slab) planes are the peak: each goes as soon as it is read
         z_full = _ordered_sum(torch.exp(-gaps)) if tail is not None else None
         z_temps = {t: _ordered_sum(torch.exp(-gaps / t)) for t in tails}
-        if fused is not None:
+        if self._fused is not None:
             # The same selection and order as the torch path below, one thread a voxel
             # (backends/metal_encode.py): on MPS, topk and sort over millions of rows of a few
             # classes were 9 of 13.5 s of a K=5 field's encode (2026-09-23).
-            lo, hi = max(0, z0 - 1), min(Z, z1 + 1)
-            around = _winners_around(lg_all[:, lo:hi].float().argmax(0), z0 - lo, z1 - z0)
-            idx, g_sel, kept = fused.select(gaps, around, win[0], N=N, exhaustive=exhaustive,
-                                            gap_range=float(gap_range), big=big, clip=float(clip))
+            win_ext, halo_lo = winners()
+            around = _winners_around(win_ext, halo_lo, zs)
+            del win_ext
+            idx, g_sel, kept = self._fused.select(gaps, around, win[0], N=N, exhaustive=exhaustive,
+                                                  gap_range=self.gap_range, big=self._big,
+                                                  clip=self.clip)
             del gaps, around, win
         elif exhaustive and EXHAUSTIVE_SHORTCUT:
             # Every class is kept, so the selection keeps all of them, and the torch path's
@@ -303,9 +487,11 @@ def encode(logits: torch.Tensor, *, depth: int = DEFAULT_DEPTH, clip: float = CL
             kept = torch.ones_like(g_sel, dtype=torch.bool)
             del gaps, win
         else:
-            idx, g_sel, kept = _select_and_order(lg_all, gaps, win, z0, z1, Z, K, N, keep,
-                                                 exhaustive, gap_range, big, clip)
+            idx, g_sel, kept = _select_and_order(gaps, win, winners, K, N, self.keep, exhaustive,
+                                                 self.gap_range, self._big, self.clip)
             del gaps, win
+        if self.keep == "shell" and after is not None:
+            self._prev_win = block[:, -1].float().argmax(0)
         r = (idx + 1).to(torch.int32)
         if N > 1:
             sup = byte_of_gap(g_sel[1:], meta).round()
@@ -313,8 +499,8 @@ def encode(logits: torch.Tensor, *, depth: int = DEFAULT_DEPTH, clip: float = CL
             # the sentinel in both arrays
             sup = torch.where(kept[1:], sup.clamp(min=1.0), torch.zeros_like(sup))
             r[1:][~kept[1:]] = 0
-            support[:, z0:z1] = sup.to(torch.uint8).cpu().numpy()
-        ranks[:, z0:z1] = r.cpu().numpy().astype(rdt, copy=False)
+            self._support.write(z0, sup.to(torch.uint8).cpu().numpy())
+        self._ranks.write(z0, r.cpu().numpy().astype(self._ranks.dtype, copy=False))
         if tail is not None:
             # Summed in class order, one add at a time: a device's own reduction order would
             # move the rounded value between machines. That buys the RANK and SUPPORT planes
@@ -328,25 +514,35 @@ def encode(logits: torch.Tensor, *, depth: int = DEFAULT_DEPTH, clip: float = CL
             kept_mass = torch.exp(-g_sel)
             kept_mass[~kept] = 0.0
             t = ((z_full - _ordered_sum(kept_mass)) / z_full).clamp(0, 1)
-            max_tail = max(max_tail, float(t.max()))
-            tail[z0:z1] = (t * TAIL_MAX).round().cpu().numpy().astype(np.uint16)
+            self._max_tail = max(self._max_tail, float(t.max()))
+            tail.write(z0, (t * TAIL_MAX).round().cpu().numpy().astype(np.uint16))
         for temp, arr in tails.items():
             z_t = z_temps[temp]
             kept_t = torch.exp(-g_sel / temp)
             kept_t[~kept] = 0.0
             t = ((z_t - _ordered_sum(kept_t)) / z_t).clamp(0, 1)
-            max_tails[temp] = max(max_tails[temp], float(t.max()))
-            arr[z0:z1] = (t * TAIL_MAX).round().cpu().numpy().astype(np.uint16)
-        del idx, g_sel, kept, z_full, z_temps
-    # what was dropped: 0 when nothing could be, the measured maximum when the tail was
-    # written, and unknown - not zero - when it was not
-    meta["max_tail"] = 0.0 if exhaustive else (max_tail if tail is not None else None)
-    meta["tail_max"] = None if (tail is None and not tails) else TAIL_MAX
-    stored = ([1.0] if tail is not None else []) + sorted(tails)
-    meta["tail_temperatures"] = stored
-    meta["max_tail_at_temperature"] = [(0.0 if exhaustive else (max_tail if t == 1.0 else max_tails[t]))
-                                       for t in stored]
-    return RankField(ranks=ranks, support=support, tail=tail, meta=meta, tails=tails or None)
+            self._max_tails[temp] = max(self._max_tails[temp], float(t.max()))
+            arr.write(z0, (t * TAIL_MAX).round().cpu().numpy().astype(np.uint16))
+        self._z += zs
+
+    def _result(self) -> RankField:
+        K, Y, X = self._shape
+        Z = self._z
+        meta = self.meta
+        meta["shape"] = [Z, Y, X]
+        tail = None if self._tail is None else self._tail.result(Z)
+        tails = {t: p.result(Z) for t, p in self._tails.items()}
+        # what was dropped: 0 when nothing could be, the measured maximum when the tail was
+        # written, and unknown - not zero - when it was not
+        meta["max_tail"] = 0.0 if self.exhaustive else (self._max_tail if tail is not None else None)
+        meta["tail_max"] = None if (tail is None and not tails) else TAIL_MAX
+        stored = ([1.0] if tail is not None else []) + sorted(tails)
+        meta["tail_temperatures"] = stored
+        meta["max_tail_at_temperature"] = [(0.0 if self.exhaustive else
+                                            (self._max_tail if t == 1.0 else self._max_tails[t]))
+                                           for t in stored]
+        return RankField(ranks=self._ranks.result(Z), support=self._support.result(Z), tail=tail,
+                         meta=meta, tails=tails or None)
 
 
 #: Off, every field takes the general torch path below; tests compare the fast paths to it.
@@ -355,10 +551,10 @@ EXHAUSTIVE_SHORTCUT = True
 METAL_ENCODE = True
 
 
-def _fused_select(lg_all, keep: str, N: int):
+def _fused_select(device, keep: str, N: int):
     """The Metal select kernel when it applies to this encode, else None: logits on MPS, the
     shell rule (0.2's clip rule stays on torch), and a depth the kernel's registers hold."""
-    if not METAL_ENCODE or keep != "shell" or lg_all.device.type != "mps":
+    if not METAL_ENCODE or keep != "shell" or torch.device(device).type != "mps":
         return None
     from .backends import metal_encode
     if N > metal_encode.NMAX or not metal_encode.available():
@@ -366,17 +562,16 @@ def _fused_select(lg_all, keep: str, N: int):
     return metal_encode
 
 
-def _select_and_order(lg_all, gaps, win, z0, z1, Z, K, N, keep, exhaustive, gap_range, big,
-                      clip):
+def _select_and_order(gaps, win, winners, K, N, keep, exhaustive, gap_range, big, clip):
     """The general torch path: which N classes a voxel keeps, and in what order.
 
-    Returns ``(idx, g_sel, kept)``, each ``(N, zs, Y, X)``: class indices in stored order, their
+    ``winners()`` gives the slab's winner map with its halo planes and whether the first plane
+    is halo (only the shell rule asks). Returns ``(idx, g_sel, kept)``, each ``(N, zs, Y, X)``: class indices in stored order, their
     true gaps, and whether each is kept. The fast paths above are held to this, byte for byte.
     """
     if keep == "shell":
-        lo, hi = max(0, z0 - 1), min(Z, z1 + 1)
-        win_ext = lg_all[:, lo:hi].float().argmax(0)
-        sh = _shell(win_ext, K, z0 - lo, z1 - z0)
+        win_ext, halo_lo = winners()
+        sh = _shell(win_ext, K, halo_lo, int(gaps.shape[1]))
         # Two (K, slab) planes live at the peak, which is what `torch.where(sh, gaps -
         # big, gaps)` cost before. `key[sh] -= big` would read better and cost far more:
         # a boolean mask materializes int64 indices, three bytes of temporary per byte
@@ -426,25 +621,48 @@ def encode_regions(logits: torch.Tensor, *, clip: float = CLIP, threshold: float
     0 stays the fill sentinel. ``slab`` and ``memory_budget`` are :func:`encode`'s: left as
     None the slab is the most z planes whose :func:`region_slab_bytes` fits the budget (1 GiB
     by default), a given ``slab`` is a positive integer taken as is, and neither changes a
-    byte of the output.
+    byte of the output. The whole volume through :class:`RegionEncoder`.
     """
     lg_all = _check(logits)
-    K = int(lg_all.shape[0])
-    Z, Y, X = (int(v) for v in lg_all.shape[1:])
-    slab = _slab_and_budget(slab, memory_budget,
-                            lambda budget: choose_region_slab((Z, Y, X), K, budget))
-    support = np.empty((K, Z, Y, X), np.uint8)
-    for z0 in range(0, Z, slab):
-        z1 = min(z0 + slab, Z)
-        # One fp32 plane rewritten in place, then the uint8 one (region_slab_bytes). A copy
-        # even from fp32: .float() would hand back the caller's logits to be written over.
-        m = lg_all[:, z0:z1].to(torch.float32, copy=True)
-        m.sub_(float(threshold)).div_(clip).clamp_(-1, 1)
-        m.mul_(SUPPORT_MAX - ZERO_LEVEL).add_(ZERO_LEVEL).round_().clamp_(1, SUPPORT_MAX)
-        support[:, z0:z1] = m.to(torch.uint8).cpu().numpy()
-        del m
-    return RankField(ranks=None, support=support, tail=None, meta={
-        "version": FORMAT_VERSION, "mode": "regions", "classes": K, "depth": K,
-        "clip": float(clip), "gap_unit": GAP_UNIT, "threshold": float(threshold),
-        "support_max": SUPPORT_MAX, "signed_support": True, "support_zero": ZERO_LEVEL,
-        "exhaustive": True, "max_tail": 0.0, "tail_max": None, "shape": [Z, Y, X]})
+    enc = RegionEncoder(clip=clip, threshold=threshold, slab=slab, memory_budget=memory_budget,
+                        planes=int(lg_all.shape[1]))
+    enc.put(lg_all)
+    return enc.close()
+
+
+class RegionEncoder(_Stream):
+    """:func:`encode_regions`, fed in z order as :class:`Encoder` is. A region's margin is its own
+    logit, so a slab needs no neighboring plane and is encoded as soon as it is full."""
+
+    def __init__(self, *, clip: float = CLIP, threshold: float = 0.0, slab: int | None = None,
+                 memory_budget: int | None = None, planes: int | None = None):
+        self.clip, self.threshold = float(clip), float(threshold)
+        super().__init__(slab, memory_budget, planes)
+
+    def _start(self, K, Y, X, device):
+        Z = self.planes if self.planes is not None else _UNBOUNDED_PLANES
+        self.slab = _slab_and_budget(self._slab, self._budget,
+                                     lambda budget: choose_region_slab((Z, Y, X), K, budget))
+        self._support = _Planes((K,), np.uint8, self.planes, Y, X)
+
+    def _drain(self, final: bool):
+        while self._n >= self.slab or (final and self._n):
+            block = self._take(min(self.slab, self._n))
+            # One fp32 plane rewritten in place, then the uint8 one (region_slab_bytes). A copy
+            # even from fp32: .float() would hand back the caller's logits to be written over.
+            m = block.to(torch.float32, copy=True)
+            del block
+            m.sub_(self.threshold).div_(self.clip).clamp_(-1, 1)
+            m.mul_(SUPPORT_MAX - ZERO_LEVEL).add_(ZERO_LEVEL).round_().clamp_(1, SUPPORT_MAX)
+            self._support.write(self._z, m.to(torch.uint8).cpu().numpy())
+            self._z += int(m.shape[1])
+            del m
+
+    def _result(self) -> RankField:
+        K, Y, X = self._shape
+        Z = self._z
+        return RankField(ranks=None, support=self._support.result(Z), tail=None, meta={
+            "version": FORMAT_VERSION, "mode": "regions", "classes": K, "depth": K,
+            "clip": self.clip, "gap_unit": GAP_UNIT, "threshold": self.threshold,
+            "support_max": SUPPORT_MAX, "signed_support": True, "support_zero": ZERO_LEVEL,
+            "exhaustive": True, "max_tail": 0.0, "tail_max": None, "shape": [Z, Y, X]})
