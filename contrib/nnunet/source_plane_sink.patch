@@ -1,0 +1,298 @@
+From d82fd67774eff1b0157eab7489ebb7bad6691391 Mon Sep 17 00:00:00 2001
+From: MH <mhalle@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:34:34 -0500
+Subject: [PATCH] nnUNetPredictorStreaming.source_plane_sink: the finished
+ logits on the model grid, one source slice at a time
+
+For consumers that store the network's output rather than the segmentation (a compact logit
+encoding, for instance) and must not hold the (num_classes, *internal_shape) volume either. Off
+by default (None). Per 3d case: begin(slab_axis, source_shape, properties), put(i, logits) for
+every source slice along the slab axis once it is final, finish() - or abort() if the case
+fails. The logits are divided by the weight sum, mirror- and fold-averaged, float32 on the
+device; with the feature ring the detached output layer is applied in fp32 (head_apply where the
+Triton kernels run, else a matmul with autocast off). 2d configurations refuse a sink.
+
+The slice normalization the export reads moves into normalized_source, with the same arithmetic,
+so the sink and the export see the same values. The segmentation, and the kernels that make it,
+are the same with and without a sink: unlike the probability writer, the sink does not turn the
+fused emit off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ nnunetv2/inference/predict_streaming.py       |  72 +++++++--
+ .../test_predict_streaming_source_sink.py     | 148 ++++++++++++++++++
+ 2 files changed, 208 insertions(+), 12 deletions(-)
+ create mode 100644 nnunetv2/tests/test_predict_streaming_source_sink.py
+
+diff --git a/nnunetv2/inference/predict_streaming.py b/nnunetv2/inference/predict_streaming.py
+index 257a0da..21ac491 100644
+--- a/nnunetv2/inference/predict_streaming.py
++++ b/nnunetv2/inference/predict_streaming.py
+@@ -337,6 +337,15 @@ class nnUNetPredictorStreaming(nnUNetPredictor):
+     probability_planes_per_chunk: int = PLANES_PER_CHUNK
+     probability_compression_threads: int = COMPRESSION_THREADS
+     probability_dtype: str = 'uint16'
++    # source_plane_sink: None (default), or an object fed the finished logits on the MODEL grid, one source slice at a
++    # time, before any resampling - for consumers that store the network's output instead of the segmentation (a
++    # compact logit encoding, for instance) and must not hold the (num_classes, *internal_shape) volume either. 3d only.
++    # Per case: begin(slab_axis, source_shape, properties) - source_shape the unpadded internal shape (the model grid, in
++    # the order of the preprocessed array); then put(i, logits) for every source index i along slab_axis, in order, with
++    # logits (C, n1, n2) float32 on the device, n1 and n2 the other two axes in increasing order, normalized by the
++    # weight sum and averaged over mirrors and folds, the output layer applied (feature ring); then finish() - or abort()
++    # if the case fails. The segmentation, and which kernels make it, are the same with and without a sink.
++    source_plane_sink = None
+ 
+     def __init__(self, *args, force_trilinear: bool = False, compile: Union[bool, str, None] = 'auto',
+                  feature_ring: bool = True, num_processes_preprocessing: int = 3, num_processes_export: int = 3,
+@@ -1295,6 +1304,8 @@ class nnUNetPredictorStreaming(nnUNetPredictor):
+         cm = self.configuration_manager
+         patch_size = list(cm.patch_size)
+         if len(patch_size) == 2:
++            if self.source_plane_sink is not None:
++                raise NotImplementedError('source_plane_sink: 3d configurations only')
+             return self._predict_case_2d(data, properties, ring_dtype, probability_writer)
+         assert len(patch_size) == 3, "streaming prediction supports 2d and 3d configurations only"
+ 
+@@ -1411,18 +1422,22 @@ class nnUNetPredictorStreaming(nnUNetPredictor):
+                 region_labels = torch.tensor(lm.regions_class_order, dtype=torch.int32, device=device) \
+                     if has_regions else None
+ 
+-            def get_inplane(src_idx_unpadded: int) -> torch.Tensor:
+-                cached = inplane_cache.get(src_idx_unpadded)
+-                if cached is not None:
+-                    return cached
++            def normalized_source(src_idx_unpadded: int) -> torch.Tensor:
++                """One finished source slice divided by its weight sum: (C or KF, cs0, cs1) fp32 on the device."""
+                 slot = (src_idx_unpadded + pad_off) % ring_capacity
+                 if fr is None:
+                     logit_slice = ring[:, slot, cross0_crop, cross1_crop]         # (C, cs0, cs1)
+                     npred_slice = ring_npred[slot, cross0_crop, cross1_crop]      # (cs0, cs1)
+-                    normalized = (logit_slice / npred_slice).float()              # divide in ring dtype, then upcast
+-                else:                                  # feature ring: the features, normalized in fp32
+-                    normalized = ring[:, slot, cross0_crop, cross1_crop].float() / \
+-                        ring_npred[slot, cross0_crop, cross1_crop].float()
++                    return (logit_slice / npred_slice).float()                    # divide in ring dtype, then upcast
++                # feature ring: the features, normalized in fp32
++                return ring[:, slot, cross0_crop, cross1_crop].float() / \
++                    ring_npred[slot, cross0_crop, cross1_crop].float()
++
++            def get_inplane(src_idx_unpadded: int) -> torch.Tensor:
++                cached = inplane_cache.get(src_idx_unpadded)
++                if cached is not None:
++                    return cached
++                normalized = normalized_source(src_idx_unpadded)
+                 if cross_sel is not None:
+                     # separate-z axis in the cross-section: select first, then bilinear is linear along the other
+                     # cross axis and an exact identity along this one (its size already is the target size)
+@@ -1490,6 +1505,24 @@ class nnUNetPredictorStreaming(nnUNetPredictor):
+                     j += 1
+                 emitted = j
+ 
++            src_sink = self.source_plane_sink
++            src_emitted = 0                 # source slices handed to src_sink so far
++
++            def emit_source(final_hi_pad: int):
++                """Hand src_sink every source slice below final_hi_pad (padded): final, as for emit_available."""
++                nonlocal src_emitted
++                while src_emitted < source_shape[a] and src_emitted + pad_off < final_hi_pad:
++                    logits = normalized_source(src_emitted)
++                    if fr is not None:                       # features -> logits, in fp32 as in the emit
++                        if use_kernels:
++                            logits = _sk.head_apply(logits, head_W, head_b)
++                        else:
++                            with torch.autocast(device.type, enabled=False):
++                                logits = torch.mm(head_W, logits.reshape(logits.shape[0], -1)).view(
++                                    head_W.shape[0], *logits.shape[1:]) + head_b[:, None, None]
++                    src_sink.put(src_emitted, logits)
++                    src_emitted += 1
++
+             # ---- sliding-window positions within a slab, patches cut from the device-resident input ----
+             cross_offsets = [(o0, o1) for o0 in steps[cross[0]] for o1 in steps[cross[1]]]
+ 
+@@ -1545,10 +1578,25 @@ class nnUNetPredictorStreaming(nnUNetPredictor):
+                         del pred, pred_c
+ 
+             # Slab axis outermost: once a slab is flushed (all folds), the slices below the next one are final.
+-            for k, s_slab in enumerate(slab_steps):
+-                flush_slab(s_slab)
+-                emit_available(slab_steps[k + 1] if k + 1 < len(slab_steps) else shape_padded[a] + 1)
+-            assert emitted == target_slab, f"streaming emit incomplete: emitted {emitted} of {target_slab} target slices"
++            try:
++                if src_sink is not None:
++                    src_sink.begin(a, tuple(int(n) for n in source_shape), properties)
++                for k, s_slab in enumerate(slab_steps):
++                    flush_slab(s_slab)
++                    final_hi = slab_steps[k + 1] if k + 1 < len(slab_steps) else shape_padded[a] + 1
++                    if src_sink is not None:
++                        emit_source(final_hi)
++                    emit_available(final_hi)
++                assert emitted == target_slab, \
++                    f"streaming emit incomplete: emitted {emitted} of {target_slab} target slices"
++                assert src_sink is None or src_emitted == source_shape[a], \
++                    f"source_plane_sink incomplete: {src_emitted} of {source_shape[a]} source slices"
++            except BaseException:
++                if src_sink is not None:
++                    src_sink.abort()
++                raise
++            if src_sink is not None:
++                src_sink.finish()
+ 
+             if self.verbose and device.type == 'cuda':
+                 print(f'[streaming] peak GPU allocated this case = '
+diff --git a/nnunetv2/tests/test_predict_streaming_source_sink.py b/nnunetv2/tests/test_predict_streaming_source_sink.py
+new file mode 100644
+index 0000000..363d589
+--- /dev/null
++++ b/nnunetv2/tests/test_predict_streaming_source_sink.py
+@@ -0,0 +1,148 @@
++"""
++nnUNetPredictorStreaming.source_plane_sink: the finished logits on the model grid, one source slice at a time.
++
++- the sink is handed every source slice once, in order along the slab axis, with the shapes and the properties the
++  class attribute documents, and finish() after the last; a failing case calls abort() and not finish();
++- the segmentation is identical with and without a sink (logit and feature ring, softmax and regions, with TTA and a
++  fold ensemble): the sink only reads the ring;
++- what it is handed is the stock predictor's logits (nnUNetPredictor.predict_logits_from_preprocessed_data on the same
++  preprocessed case) up to the rounding of the two accumulations;
++- 2d configurations refuse a sink.
++CPU only: on CUDA the feature ring's sink applies the output layer with the emit's own kernel (head_apply).
++"""
++import tempfile
++import unittest
++
++import numpy as np
++import torch
++
++from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
++from nnunetv2.inference.predict_streaming import nnUNetPredictorStreaming
++from nnunetv2.inference.streaming_pipeline import load_npy_case
++from nnunetv2.preprocessing.preprocessors.default_preprocessor import DefaultPreprocessor
++from nnunetv2.tests.test_predict_streaming_batch import NUM_CLASSES as FOLDER_CLASSES, _image, write_model_folder
++from nnunetv2.tests.test_predict_streaming_feature_ring import NUM_CLASSES, _case, _predictor
++
++CPU = torch.device('cpu')
++
++
++class Collect:
++    """A sink that keeps everything it is handed."""
++
++    def __init__(self, fail_at=None):
++        self.fail_at, self.calls = fail_at, []
++
++    def begin(self, slab_axis, source_shape, properties):
++        self.calls.append('begin')
++        self.slab_axis, self.source_shape, self.properties, self.planes = slab_axis, source_shape, properties, []
++
++    def put(self, i, logits):
++        if i == self.fail_at:
++            raise RuntimeError('this sink fails')
++        assert i == len(self.planes), f'slice {i} out of order'
++        self.planes.append(logits.detach().cpu().clone())
++
++    def finish(self):
++        self.calls.append('finish')
++
++    def abort(self):
++        self.calls.append('abort')
++
++    def volume(self):
++        """(C, *source_shape): the planes stacked, back in the preprocessed array's axis order."""
++        a = self.slab_axis
++        perm = [a] + [ax for ax in range(3) if ax != a]
++        return torch.stack(self.planes, 1).permute(0, *[1 + int(i) for i in np.argsort(perm)])
++
++
++class TestSourcePlaneSink(unittest.TestCase):
++    def _run(self, sink, **kw):
++        data, props = _case((30, 27, 21), (37, 25, 26))
++        p = _predictor(CPU, **kw)
++        p.source_plane_sink = sink
++        p._prepare_standalone_inference()
++        return p._predict_and_export_streaming(data, props, ring_dtype=torch.float32), data, props
++
++    def test_every_source_slice_in_order_then_finish(self):
++        for slab_axis in (0, 1, 2):
++            sink = Collect()
++            data, props = _case((30, 27, 21), (37, 25, 26))
++            p = _predictor(CPU)
++            p.source_plane_sink = sink
++            p._prepare_standalone_inference()
++            p._predict_and_export_streaming(data, props, slab_axis=slab_axis, ring_dtype=torch.float32)
++            self.assertEqual(sink.calls, ['begin', 'finish'])
++            self.assertEqual(sink.slab_axis, slab_axis)
++            self.assertEqual(sink.source_shape, (30, 27, 21))
++            self.assertIs(sink.properties, props)
++            cross = [s for ax, s in enumerate((30, 27, 21)) if ax != slab_axis]
++            self.assertEqual(len(sink.planes), (30, 27, 21)[slab_axis])
++            self.assertEqual({tuple(x.shape) for x in sink.planes}, {(NUM_CLASSES, *cross)})
++            self.assertEqual({x.dtype for x in sink.planes}, {torch.float32})
++
++    def test_the_segmentation_is_the_same_with_a_sink(self):
++        for kw in (dict(), dict(feature_ring=False), dict(regions=[1, 2, 3, (2, 3)][:3], num_classes=3),
++                   dict(tta=True), dict(folds=2)):
++            ref, _, _ = self._run(None, **kw)
++            sink = Collect()
++            got, _, _ = self._run(sink, **kw)
++            np.testing.assert_array_equal(got, ref, err_msg=str(kw))
++            self.assertEqual(sink.calls, ['begin', 'finish'])
++
++    def test_the_feature_ring_hands_over_the_logit_rings_logits(self):
++        a, b = Collect(), Collect()
++        self._run(a, feature_ring=False)
++        self._run(b, feature_ring=True)
++        la, lb = a.volume(), b.volume()
++        self.assertEqual(la.shape[0], NUM_CLASSES)
++        self.assertLess(float((la - lb).abs().max()), 1e-3)
++
++    def test_a_failing_case_aborts_the_sink(self):
++        sink = Collect(fail_at=4)
++        with self.assertRaisesRegex(RuntimeError, 'this sink fails'):
++            self._run(sink)
++        self.assertEqual(sink.calls, ['begin', 'abort'])
++
++    def test_2d_configurations_refuse_a_sink(self):
++        data, props = _case((6, 20, 22), (6, 20, 22))
++        p = _predictor(CPU, patch=(16, 16), feature_ring=False)
++        p.source_plane_sink = Collect()
++        with self.assertRaises(NotImplementedError):
++            p._predict_and_export_streaming(data, props)
++
++
++class TestAgainstTheStockPredictor(unittest.TestCase):
++    def test_the_sink_sees_the_stock_predictors_model_grid_logits(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            write_model_folder(tmp)
++            img, props = _image(1, (36, 30, 33)), {'spacing': [1.3, 0.8, 1.0]}
++            stock = nnUNetPredictor(tile_step_size=0.5, use_gaussian=True, use_mirroring=False, device=CPU,
++                                    allow_tqdm=False)
++            stock.initialize_from_trained_model_folder(tmp, (0,), 'checkpoint_final.safetensors')
++            data, _, _ = DefaultPreprocessor(verbose=False).run_case_npy(
++                img, None, dict(props), stock.plans_manager, stock.configuration_manager, stock.dataset_json)
++            ref = stock.predict_logits_from_preprocessed_data(torch.from_numpy(data)).float()
++            for feature_ring in (False, True):
++                for ring_dtype in (torch.float32, torch.half):
++                    sink = Collect()
++                    p = nnUNetPredictorStreaming(tile_step_size=0.5, use_gaussian=True, use_mirroring=False,
++                                                 device=CPU, allow_tqdm=False, quiet=True, compile=False,
++                                                 feature_ring=feature_ring)
++                    p.initialize_from_folder_base_trainer(tmp, [0])
++                    p.source_plane_sink = sink
++                    p.predict_single_case_streaming((img, props), load_npy_case, None, ring_dtype=ring_dtype)
++                    got = sink.volume()
++                    what = f'feature_ring={feature_ring} ring {ring_dtype}'
++                    self.assertEqual(tuple(got.shape), (FOLDER_CLASSES, *data.shape[1:]), what)
++                    # The stock predictor accumulates in fp16 whatever the ring does. Inside, that rounds a logit to
++                    # its fp16 step (0.0625 between 64 and 128; these run to -80). At the faces and corners every
++                    # tile reaching a voxel weighs it by the Gaussian's tail, under fp16's normal range, so the
++                    # stock sums lose more there (measured: up to 0.5 within two voxels of a face, 0.07 inside).
++                    d = (got - ref).abs()
++                    self.assertLess(float(d[:, 2:-2, 2:-2, 2:-2].max()), 0.125, what)
++                    self.assertLess(float(d.mean()), 0.01, what)
++                    self.assertGreater(float((got.argmax(0) == ref.argmax(0)).float().mean()), 0.999, what)
++
++
++if __name__ == '__main__':
++    unittest.main()
+-- 
+2.56.0
+
