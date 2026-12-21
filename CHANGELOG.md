@@ -8,6 +8,11 @@
   compact planes reach the host. The field is byte for byte `encode`'s on the whole volume, meta
   included; `encode` and `encode_regions` now run through them, and give the same bytes and meta as
   before on 168 saved encodes (CPU and Metal).
+- **The encoder's select step on CUDA is one Triton kernel** (`backends/triton_encode.py`), as it
+  already was on Metal. It stores exactly what the torch path stores; the fast-path tests now run
+  every select kernel the box has, and passed on an A10. With it, the nnU-Net sink adds 12 %
+  (organs, K=25) and 26 % (total, K=118) to the GPU pass on a torso CT, against 32 % and 71 %
+  with topk and sort.
 - **contrib/nnunet**: a patch adding `source_plane_sink` to nnU-Net's `nnUNetPredictorStreaming`
   (every finished model-grid slice, in order, before resampling; the fused Triton emit still
   runs), and `RankfieldSink`, which streams each case into `Encoder` and places the field as

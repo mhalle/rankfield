@@ -466,9 +466,10 @@ class Encoder(_Stream):
         z_full = _ordered_sum(torch.exp(-gaps)) if tail is not None else None
         z_temps = {t: _ordered_sum(torch.exp(-gaps / t)) for t in tails}
         if self._fused is not None:
-            # The same selection and order as the torch path below, one thread a voxel
-            # (backends/metal_encode.py): on MPS, topk and sort over millions of rows of a few
-            # classes were 9 of 13.5 s of a K=5 field's encode (2026-09-23).
+            # The same selection and order as the torch path below, in one kernel
+            # (backends/metal_encode.py on MPS, backends/triton_encode.py on CUDA): topk and
+            # sort over millions of rows of a few classes were 9 of 13.5 s of a K=5 field's
+            # encode on MPS (2026-09-23), and most of what the nnU-Net sink cost on an A10.
             win_ext, halo_lo = winners()
             around = _winners_around(win_ext, halo_lo, zs)
             del win_ext
@@ -549,17 +550,26 @@ class Encoder(_Stream):
 EXHAUSTIVE_SHORTCUT = True
 #: Off, MPS takes the torch path; tests compare the Metal kernel to it.
 METAL_ENCODE = True
+#: Off, CUDA takes the torch path; tests compare the Triton kernel to it.
+TRITON_ENCODE = True
 
 
 def _fused_select(device, keep: str, N: int):
-    """The Metal select kernel when it applies to this encode, else None: logits on MPS, the
-    shell rule (0.2's clip rule stays on torch), and a depth the kernel's registers hold."""
-    if not METAL_ENCODE or keep != "shell" or torch.device(device).type != "mps":
+    """The select kernel when one applies to this encode, else None: Metal on MPS, Triton on
+    CUDA; the shell rule (0.2's clip rule stays on torch), and a depth the kernel's registers
+    hold."""
+    kind = torch.device(device).type
+    if keep != "shell":
         return None
-    from .backends import metal_encode
-    if N > metal_encode.NMAX or not metal_encode.available():
+    if kind == "mps" and METAL_ENCODE:
+        from .backends import metal_encode as kernel
+    elif kind == "cuda" and TRITON_ENCODE:
+        from .backends import triton_encode as kernel
+    else:
         return None
-    return metal_encode
+    if N > kernel.NMAX or not kernel.available():
+        return None
+    return kernel
 
 
 def _select_and_order(gaps, win, winners, K, N, keep, exhaustive, gap_range, big, clip):
