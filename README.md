@@ -16,7 +16,11 @@ without ever materializing the K-channel volume.
   rules, with the measurements behind each.
 - `docs/overview.md` is the same in one page, for someone who ships a segmentation tool:
   the vocabulary, the knobs and their defaults, and the measured limits.
+- `docs/nnunet.md` is for nnU-Net's maintainers: where rankfield attaches to the predictor,
+  what it needs there and why, the code that does it today, and what it gives on real logits.
 - `rankfield.encode` / `encode_regions`: logits -> `RankField`.
+- `rankfield.Encoder` / `RegionEncoder`: the same, fed a plane or a slab at a time.
+- `contrib/nnunet`: the hook in nnU-Net's streaming predictor and the sink that feeds `Encoder`.
 - `margin`, `deficit`, `decode_groups`, `probabilities`, `tail_at`: the fields.
 - `restore`: labels on any grid from `Part`s, with a Metal and a Triton kernel that agree
   with the torch path bit for bit.

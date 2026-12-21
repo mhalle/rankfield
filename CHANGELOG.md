@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **Streaming encode: `Encoder` and `RegionEncoder`.** `put` the logits a plane `(K, Y, X)` or a
+  slab at a time in z order, then `close`: each slab is encoded on the logits' device once the
+  plane after it has arrived (the shell rule needs only that plane's winners), and only the
+  compact planes reach the host. The field is byte for byte `encode`'s on the whole volume, meta
+  included; `encode` and `encode_regions` now run through them, and give the same bytes and meta as
+  before on 168 saved encodes (CPU and Metal).
+- **contrib/nnunet**: a patch adding `source_plane_sink` to nnU-Net's `nnUNetPredictorStreaming`
+  (every finished model-grid slice, in order, before resampling; the fused Triton emit still
+  runs), and `RankfieldSink`, which streams each case into `Encoder` and places the field as
+  `encode_nnunet` does.
+- **docs/nnunet.md: rankfield and nnU-Net's predictor.** For nnU-Net's maintainers reworking
+  inference: where rankfield attaches (the finished, normalized and ensembled logits), what it
+  needs there and why (raw logits at fp16 or better, the case's geometry, and, if not the whole
+  volume, finished Z slabs with the neighboring planes' winners), `encode_nnunet` for today's
+  nnU-Net, and measurements on real TotalSegmentator logits: placement exact to 0.000 mm,
+  0.001 % to 0.009 % of voxels differing from the full logits' trilinear labels, and the
+  difference from nnU-Net's export on thick-slice images traced to its nearest-neighbor slice
+  axis.
+
 ## 0.3.11 - 2026-10-05
 
 - **labelfield v0.1.5**, pinned. What rankfield imports from it (the grid, the mapping, the tables
