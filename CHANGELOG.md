@@ -17,6 +17,13 @@
   (every finished model-grid slice, in order, before resampling; the fused Triton emit still
   runs), and `RankfieldSink`, which streams each case into `Encoder` and places the field as
   `encode_nnunet` does.
+- **contrib/nnunet benchmarks** (`bench_sink.py`, `bench_batch.py`, run on a Modal A10 by
+  `bench_modal.py`; results in its README). On a torso CT, nnU-Net's streaming pass with the sink
+  took 10.2 s and 2.46 GiB for the organs model (K=25). The classic route took 9.7 s for the
+  logits, 1.4 s for `rf.encode` and 508 s for nnU-Net's CPU export, with 6.74 GiB peak. For the
+  total model (K=118) the GPU stages tie (1.76 s against 1.72 s), at 1.54 GiB against 4.14 GiB.
+  Through `predict_cases_streaming`, preprocessing sets the pace, and the sink does not lengthen
+  an eight-case batch.
 - **docs/nnunet.md: rankfield and nnU-Net's predictor.** For nnU-Net's maintainers reworking
   inference: where rankfield attaches (the finished, normalized and ensembled logits), what it
   needs there and why (raw logits at fp16 or better, the case's geometry, and, if not the whole
