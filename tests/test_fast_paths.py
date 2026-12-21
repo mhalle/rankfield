@@ -2,8 +2,9 @@
 
 Two paths skip the general one (``encode._select_and_order``): the exhaustive shortcut - when
 depth reaches K every class is kept, and one stable sort of the gaps gives the stored order -
-and, on MPS, the Metal select kernel (``backends/metal_encode.py``). Both are held here to the
-general path on the same device, byte for byte, over the fields where a difference would
+and the select kernels, Metal on MPS (``backends/metal_encode.py``) and Triton on CUDA
+(``backends/triton_encode.py``). Each is held here to the general path on the same device, byte
+for byte, over the fields where a difference would
 hide: ties at the winner, at the depth cut and inside the shell (small-integer logits), fp16
 input, every depth from 1 to K, both keep rules, extra tail temperatures, and slabs of one
 plane. Each test first shows the path it names actually ran, so none of this passes vacuously.
@@ -70,6 +71,7 @@ def _general(monkeypatch, lg, **kw):
     with monkeypatch.context() as m:
         m.setattr(enc, "EXHAUSTIVE_SHORTCUT", False)
         m.setattr(enc, "METAL_ENCODE", False)
+        m.setattr(enc, "TRITON_ENCODE", False)
         return rf.encode(lg, **kw)
 
 
@@ -96,68 +98,100 @@ def test_the_exhaustive_shortcut_stores_what_the_general_path_stores(monkeypatch
     spy = _Count(enc._select_and_order)
     with monkeypatch.context() as m:
         m.setattr(enc, "_select_and_order", spy)
-        m.setattr(enc, "METAL_ENCODE", False)               # the shortcut itself, not the kernel
+        m.setattr(enc, "METAL_ENCODE", False)               # the shortcut itself, not a kernel
+        m.setattr(enc, "TRITON_ENCODE", False)
         fast = rf.encode(lg, **kw)
     assert spy.n == 0, "the general path ran: the shortcut was not taken"
     assert fast.meta["exhaustive"]
     _same(fast, general, f"{dev} {field} K={K} {keep}")
 
 
-# -- the Metal kernel ---------------------------------------------------------------------
+# -- the select kernels: Metal on MPS, Triton on CUDA ---------------------------------------
 
-@pytest.mark.parametrize("dev", GPU if "mps" in GPU else [pytest.param("mps", marks=pytest.mark.skip("no MPS"))])
+def _kernel(dev):
+    """The select kernel the encoder uses on ``dev``, if this box can run it."""
+    if dev == "mps":
+        from rankfield.backends import metal_encode as k
+    elif dev == "cuda":
+        from rankfield.backends import triton_encode as k
+    else:
+        return None
+    return k if k.available() else None
+
+
+KERNEL_DEVICES = [d for d in GPU if _kernel(d) is not None] or \
+    [pytest.param("none", marks=pytest.mark.skip("no MPS, and no CUDA with Triton"))]
+
+
+@pytest.mark.parametrize("dev", KERNEL_DEVICES)
 @pytest.mark.parametrize("field", FIELDS)
 @pytest.mark.parametrize("K,depth", CASES)
-def test_the_metal_kernel_stores_what_the_general_path_stores(monkeypatch, dev, field, K, depth):
-    if dev != "mps":
-        pytest.skip("the kernel is Metal")
-    from rankfield.backends import metal_encode
+def test_the_select_kernel_stores_what_the_general_path_stores(monkeypatch, dev, field, K, depth):
+    kernel = _kernel(dev)
     lg = FIELDS[field](K).to(dev)
     kw = dict(depth=depth, tail_temperatures=(1.0, 4.0))
     general = _general(monkeypatch, lg, **kw)
-    spy = _Count(metal_encode.select)
+    spy = _Count(kernel.select)
     with monkeypatch.context() as m:
-        m.setattr(metal_encode, "select", spy)
+        m.setattr(kernel, "select", spy)
         fast = rf.encode(lg, **kw)
     assert spy.n > 0, "the kernel did not run"
-    _same(fast, general, f"{field} K={K} depth={depth}")
+    _same(fast, general, f"{dev} {field} K={K} depth={depth}")
 
 
-@pytest.mark.skipif("mps" not in GPU, reason="the kernel is Metal")
+@pytest.mark.parametrize("dev", KERNEL_DEVICES)
 @pytest.mark.parametrize("slab", [1, 2, 1000])
-def test_the_kernel_does_not_care_how_the_volume_is_slabbed(monkeypatch, slab):
-    lg = ties(8, shape=(6, 11, 13), seed=3).to("mps")
+def test_the_kernel_does_not_care_how_the_volume_is_slabbed(monkeypatch, dev, slab):
+    lg = ties(8, shape=(6, 11, 13), seed=3).to(dev)
     _same(rf.encode(lg, depth=4, slab=slab), _general(monkeypatch, lg, depth=4, slab=slab),
-          f"slab {slab}")
+          f"{dev} slab {slab}")
 
 
-@pytest.mark.skipif("mps" not in GPU, reason="the kernel is Metal")
-def test_the_kernel_agrees_with_the_cpu_on_tie_heavy_fields():
+@pytest.mark.parametrize("dev", KERNEL_DEVICES)
+def test_the_kernel_agrees_with_the_cpu_on_tie_heavy_fields(dev):
     """The reason the torch path settles ties by index at all: the bytes must not depend on
-    the device. The kernel is a third implementation of the same rule."""
+    the device. Each kernel is another implementation of the same rule."""
     for seed in range(4):
         lg = ties(12, shape=(6, 8, 10), seed=seed)
-        cpu, mps = rf.encode(lg, depth=5), rf.encode(lg.to("mps"), depth=5)
-        np.testing.assert_array_equal(cpu.ranks, mps.ranks)
-        np.testing.assert_array_equal(cpu.support, mps.support)
+        cpu, gpu = rf.encode(lg, depth=5), rf.encode(lg.to(dev), depth=5)
+        np.testing.assert_array_equal(cpu.ranks, gpu.ranks)
+        np.testing.assert_array_equal(cpu.support, gpu.support)
 
 
-@pytest.mark.skipif("mps" not in GPU, reason="the kernel is Metal")
-def test_a_depth_past_the_kernels_registers_takes_the_torch_path(monkeypatch):
-    from rankfield.backends import metal_encode
-    assert metal_encode.NMAX == NMAX
-    lg = logits(K=40, shape=(3, 5, 6)).to("mps")
-    spy = _Count(metal_encode.select)
-    monkeypatch.setattr(metal_encode, "select", spy)
-    code = rf.encode(lg, depth=metal_encode.NMAX + 1)
-    assert spy.n == 0 and code.ranks.shape[0] == metal_encode.NMAX + 1
+@pytest.mark.parametrize("dev", KERNEL_DEVICES)
+def test_a_streamed_encode_takes_the_kernel_and_stores_the_same(monkeypatch, dev):
+    """rankfield.Encoder, fed a plane at a time, reaches the kernel with a halo of one plane's
+    winners: the bytes are the general path's on the whole volume."""
+    kernel = _kernel(dev)
+    lg = logits(K=20, shape=(9, 12, 14), seed=2, noise=0.4).to(dev)
+    general = _general(monkeypatch, lg, depth=6)
+    spy = _Count(kernel.select)
+    with monkeypatch.context() as m:
+        m.setattr(kernel, "select", spy)
+        e = rf.Encoder(depth=6, slab=2)
+        for z in range(lg.shape[1]):
+            e.put(lg[:, z])
+        fast = e.close()
+    assert spy.n == 5
+    _same(fast, general, f"{dev} streamed")
 
 
-@pytest.mark.skipif("mps" not in GPU, reason="the kernel is Metal")
-def test_the_clip_rule_stays_on_torch(monkeypatch):
-    """Format 0.2's rule has no shell and no pinned winner; the kernel is the shell rule's."""
-    from rankfield.backends import metal_encode
-    spy = _Count(metal_encode.select)
-    monkeypatch.setattr(metal_encode, "select", spy)
-    rf.encode(logits(K=8).to("mps"), depth=4, keep="clip")
+@pytest.mark.parametrize("dev", KERNEL_DEVICES)
+def test_a_depth_past_the_kernels_registers_takes_the_torch_path(monkeypatch, dev):
+    kernel = _kernel(dev)
+    assert kernel.NMAX == NMAX
+    lg = logits(K=40, shape=(3, 5, 6)).to(dev)
+    spy = _Count(kernel.select)
+    monkeypatch.setattr(kernel, "select", spy)
+    code = rf.encode(lg, depth=kernel.NMAX + 1)
+    assert spy.n == 0 and code.ranks.shape[0] == kernel.NMAX + 1
+
+
+@pytest.mark.parametrize("dev", KERNEL_DEVICES)
+def test_the_clip_rule_stays_on_torch(monkeypatch, dev):
+    """Format 0.2's rule has no shell and no pinned winner; the kernels are the shell rule's."""
+    kernel = _kernel(dev)
+    spy = _Count(kernel.select)
+    monkeypatch.setattr(kernel, "select", spy)
+    rf.encode(logits(K=8).to(dev), depth=4, keep="clip")
     assert spy.n == 0
