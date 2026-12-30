@@ -197,8 +197,16 @@ interpolates.**
 zero level set is c's surface, with an interior gradient to shade and mesh. **That is the
 field a renderer wants**, and it is not gauge-equivalent. The union of a group's members has
 its own margin, `d_S - d_notS`, which is not the max of member margins (that would put a
-surface at every internal boundary the group dissolves). Rendering floors levels at
-`-clip`; the restore reads the true level.
+surface at every internal boundary the group dissolves).
+
+Both fields read a stored gap at its true value; only an ABSENT class reads `-clip`. Until
+0.3.12 `margin()` and `decode_groups()` floored stored gaps at the clip too. A surface sits
+where the margin crosses zero between two voxels, so a floor at either end moves it toward the
+midpoint, and it undid the shell rule for every surface, area and volume. Measured against the
+models' own logits (ten runs of six models on five scans, 384 structures and groups): the worst
+structure's mean surface error was 0.256 mm floored and 0.024 mm unfloored, its volume error
+22.4 % and 1.4 %. A renderer that needs a bounded field clamps the margin itself, after the
+subtraction; `decode_groups(quantize=True)` does, and its bytes did not change.
 
 ## The restore
 

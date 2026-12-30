@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **`margin()` and `decode_groups()` read stored gaps at their true value** instead of flooring
+  them at the clip. The floor moved every surface toward the voxel midpoint where the logits
+  change by more than the clip within a voxel: on ten real model runs, by up to 0.256 mm on
+  average over a structure, and 22 % of a thin rib's volume. Unfloored, the same stored bytes
+  give 0.024 mm and 1.4 %. Nothing stored changes. **A caller that relied on values within
+  `[-clip, clip]` must clamp them itself** (`np.clip(m, -clip, clip)` gives exactly the old
+  field); `decode_groups(quantize=True)` still does, and returns the same bytes as before.
+
 ## 0.3.12 - 2026-12-21
 
 - **Streaming encode: `Encoder` and `RegionEncoder`.** `put` the logits a plane `(K, Y, X)` or a
