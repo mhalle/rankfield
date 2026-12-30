@@ -32,7 +32,7 @@ Per part, the block that gives the bytes meaning:
 | `gap_unit` | `logit` | what gaps, levels, the clip and the range are measured in |
 | `gap_curve`, `gap_range`, `gap_origin` | `log`, 64, 0.5 | the byte -> gap map, see below |
 | `clip` | 8 | non-winners farther behind than this are not kept; the restore's floor |
-| `keep` | `shell` | the keep rule, see below |
+| `keep` | `shell+runner-up` | the keep rule, see below; a record of how the planes were chosen, which no reader needs |
 | `support_max`, `rank_sentinel`, `tail_max` | 255, 0, 65535 | constants of the format |
 | `tail_temperatures` | `[1.0]` | the temperatures a tail plane was written at (0.4) |
 | `max_tail_at_temperature` | | the largest dropped fraction at each of those, same order (0.4) |
@@ -70,13 +70,20 @@ differing voxels and 6-11 % off the bytes at range 16, and left the structure-le
 exactly where uniform had it); it is what makes a range of 64 affordable, and the range
 is what the keep rule below needs.
 
-## The keep rule: shell
+## The keep rule: shell, and the runner-up
 
 Kept at a voxel, in this order, until the planes are full:
 
 1. every class that wins at the voxel or at any of its 26 neighbors, with its true gap,
    however far behind it is here (byte 1 at least);
-2. then the non-winners within `clip`, closest first.
+2. then the non-winners within `clip`, closest first;
+3. then, where another class wins at one of the 26 neighbors, the true runner-up even if it is
+   past `clip`.
+
+Rule 3 is what `shell+runner-up` adds to `shell`. It never evicts anything: it takes a plane the
+first two left free. `keep="shell"` writes the first two alone, as every release to 0.3.12 did.
+The version did not change with it, because no byte changed meaning: an older reader decodes the
+extra entry as it does any class kept at its true gap.
 
 Kept entries are ordered by gap; dropped entries are the sentinel and come last. `ranks[1]`
 is the nearest KEPT class, which is the true runner-up only where the runner-up survived the
@@ -100,6 +107,20 @@ voxel consults at most 8 corners), depth 4 dropped a neighboring winner at 141 v
 still lost nothing at four decimals. Deeper planes are sentinel almost everywhere and cost
 bytes accordingly (nothing) and restore time on the CPU (a half more at 8 than at 6).
 
+Rule 3 is for surfaces. Next to a boundary the shell names a class whatever its gap, so without
+the runner-up `ranks[1]` was merely the nearest class kept, and the winner's margin, its lead over
+the runner-up, came out too large by the difference. Where two thin structures and the
+background meet, that moved a surface. Against the models' own logits, both read by `margin()`
+at true gaps (ten runs of six models on five scans, 384 structures and groups):
+
+| encoding | worst structure's mean surface error | worst 99th percentile | worst volume error | bytes, ranks and support |
+|---|---|---|---|---|
+| `shell` | 0.024 mm | 0.31 mm | 1.37 % | 1 |
+| **`shell+runner-up`** | **0.0038 mm** | **0.014 mm** | **0.32 %** | **1.036** (1.003 to 1.105 by run) |
+
+Restored labels hardly move, as they should not: 644 of 354 million voxels differ between the
+two, of which `shell` had 218 as the logits do and `shell+runner-up` 390.
+
 That is one anatomy at one spacing. A 27-voxel neighborhood can hold 27 distinct winners,
 and how close a real model comes to that is a property of the model, not of the format.
 
@@ -108,8 +129,10 @@ and how close a real model comes to that is a property of the model, not of the 
 The shell rule narrows the floor's bias. It does not bound it. Three things are easy to read
 into the rule above, and none of them hold.
 
-**`ranks[1]` is not always the true runner-up.** Shell classes take the planes first, so a
-closer non-winner can be evicted by a class that wins at a neighbor and trails badly here.
+**`ranks[1]` is not always the true runner-up.** Shell classes take the planes first, so where
+they fill the depth a closer non-winner is evicted by a class that wins at a neighbor and
+trails badly here. (Rule 3 needs a free plane. Away from any boundary the runner-up can be past
+the clip and absent, and the winner then reads `+clip`.)
 `margin()` then reports the lead over the nearest kept class, an upper bound on the true lead.
 
 **The shell can overflow.** When more classes win in the neighborhood than the depth holds,

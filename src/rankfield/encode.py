@@ -5,6 +5,11 @@ voxel or at any of its 26 neighbors, with its true gap; then the closest non-win
 within ``clip``; until the planes are full. Kept entries are ordered by gap, and dropped
 entries are the sentinel and come last (a reader may stop at the first one).
 
+``shell+runner-up``, the default, adds one entry to that: next to a boundary - where some other
+class wins within the 26 neighbors - the runner-up is kept too, past the clip if need be, when
+a plane is free. The winner's margin is its lead over the runner-up, and without it that lead
+was read off a farther class: see :func:`_keep_runner_up`.
+
 Why: a class dropped by the clip is floored at ``-clip`` by the restore, an UPPER bound on
 its deficit, which over-credits it exactly where it matters - thin structures grew (a 12th
 rib by 19 %). Carrying the neighbors' winners narrows that, because a class that wins at
@@ -16,7 +21,8 @@ in ``tests/test_review_fixes.py`` and measured in the format document under "Wha
 rule does not promise":
 
 * ``ranks[1]`` is the nearest KEPT class, not always the true runner-up: shell classes take
-  the planes first, so a closer non-winner can be evicted by one that wins at a neighbor.
+  the planes first, so where they fill them a closer non-winner is evicted by one that wins at
+  a neighbor (and under plain ``shell`` the clip can drop it with planes to spare).
 * A 27-voxel neighborhood can hold more winners than ``depth`` planes. The class dropped
   then is the farthest shell class - never the winner, which the depth cut keeps.
 * A class kept at one corner and dropped at another still reads at the floor there, so it
@@ -36,7 +42,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from ._torch import torch
-from .code import (CLIP, DEFAULT_DEPTH, FORMAT_VERSION, GAP_ORIGIN, GAP_RANGE, GAP_UNIT,
+from .code import (CLIP, DEFAULT_DEPTH, DEFAULT_KEEP, FORMAT_VERSION, GAP_ORIGIN, GAP_RANGE, GAP_UNIT, KEEP_RULES,
                    SUPPORT_MAX, TAIL_MAX, ZERO_LEVEL, RankField, byte_of_gap, rank_dtype)
 
 
@@ -94,6 +100,56 @@ def _shell(win_ext: torch.Tensor, K: int, halo_lo: int, zs: int) -> torch.Tensor
             for dx in (0, 1, 2):
                 shell.scatter_(0, around[dz:dz + zs, dy:dy + Y, dx:dx + X][None], True)
     return shell
+
+
+def _near_a_boundary(around: torch.Tensor) -> torch.Tensor:
+    """``(zs, Y, X)`` bool: whether some other class wins at one of the voxel's 26 neighbors.
+    ``around`` is :func:`_winners_around`'s map."""
+    zs, Y, X = (int(v) - 2 for v in around.shape)
+    here = around[1:-1, 1:-1, 1:-1]
+    near = torch.zeros_like(here, dtype=torch.bool)
+    for dz in (0, 1, 2):
+        for dy in (0, 1, 2):
+            for dx in (0, 1, 2):
+                near |= around[dz:dz + zs, dy:dy + Y, dx:dx + X] != here
+    return near
+
+
+def _keep_runner_up(idx: torch.Tensor, g_sel: torch.Tensor, kept: torch.Tensor, near: torch.Tensor):
+    """Where ``near``, keep the nearest class the clip dropped, if it is nearer than every
+    kept non-winner - that is, the true runner-up - and put it second, where its gap places it.
+
+    Why: next to a boundary the shell already names a class, so ``ranks[1]`` read as the
+    runner-up when it was only the nearest class KEPT, and the winner's margin came out too
+    large by the difference: 0.5 to 4.6 logits at a fifth of the boundary edges of a 3 mm rib,
+    which moved its surface. Away from a boundary no surface needs the number, and storing it
+    there would cost most of a plane.
+
+    The selection already holds the class: after the shell the planes go to the nearest
+    non-winners whatever their gap, and the clip only unmarks them. So this needs no logits,
+    and runs alike after the torch path and after the select kernels. Where the shell filled
+    the planes there is no dropped entry, and nothing changes. The lowest class index wins a
+    tie. Arrays are ``(N, zs, Y, X)`` in stored order: kept by gap, then dropped by class."""
+    N = int(idx.shape[0])
+    if N < 2:
+        return idx, g_sel, kept
+    far = torch.full_like(g_sel[0], float("inf"))
+    # strict comparisons over ascending class: the first of equal gaps, on every device
+    best, at = far, torch.zeros_like(idx[0])
+    for j in range(1, N):
+        nearer = ~kept[j] & (g_sel[j] < best)
+        best = torch.where(nearer, g_sel[j], best)
+        at = torch.where(nearer, j, at)
+    # kept entries are in order of gap, so the nearest kept non-winner is entry 1
+    add = near & (at > 0) & (best < torch.where(kept[1], g_sel[1], far))
+    del best, far
+    planes = torch.arange(N, device=idx.device).reshape(N, 1, 1, 1)
+    # entries 1 .. at-1 move back one, and entry `at` comes to 1
+    src = torch.where(planes == 1, at, torch.where((planes > 1) & (planes <= at), planes - 1, planes))
+    src = torch.where(add, src, planes)
+    kept = torch.gather(kept, 0, src)
+    kept[1] |= add
+    return torch.gather(idx, 0, src), torch.gather(g_sel, 0, src), kept
 
 
 def _select(key: torch.Tensor, N: int) -> torch.Tensor:
@@ -218,13 +274,14 @@ def _slab_and_budget(slab, memory_budget, choose) -> int:
 
 
 def encode(logits: torch.Tensor, *, depth: int = DEFAULT_DEPTH, clip: float = CLIP,
-           keep: str = "shell", curve: str = "log", gap_range: float = GAP_RANGE,
+           keep: str = DEFAULT_KEEP, curve: str = "log", gap_range: float = GAP_RANGE,
            gap_origin: float = GAP_ORIGIN, slab: int | None = None,
            memory_budget: int | None = None, with_tail: bool = True,
            tail_temperatures: Sequence[float] = (1.0,)) -> RankField:
     """``(K, Z, Y, X)`` logits -> :class:`RankField`.
 
-    ``keep`` is ``"shell"`` (format 0.3) or ``"clip"`` (0.2's rule: within the clip only);
+    ``keep`` is ``"shell+runner-up"``, ``"shell"`` (format 0.3: without the runner-up past the
+    clip next to a boundary) or ``"clip"`` (0.2's rule: within the clip only);
     ``curve`` ``"log"`` or ``"uniform"``; with ``keep="clip"``, ``curve="uniform"`` and
     ``gap_range=clip`` the bytes are format 0.2's. ``slab`` is the z planes encoded at once,
     a positive integer; left as None it is sized so the working set (:func:`slab_bytes`)
@@ -383,12 +440,12 @@ class Encoder(_Stream):
     slab and one plane, the caller's own tensors) are outside that budget.
     """
 
-    def __init__(self, *, depth: int = DEFAULT_DEPTH, clip: float = CLIP, keep: str = "shell",
+    def __init__(self, *, depth: int = DEFAULT_DEPTH, clip: float = CLIP, keep: str = DEFAULT_KEEP,
                  curve: str = "log", gap_range: float = GAP_RANGE, gap_origin: float = GAP_ORIGIN,
                  slab: int | None = None, memory_budget: int | None = None, with_tail: bool = True,
                  tail_temperatures: Sequence[float] = (1.0,), planes: int | None = None):
-        if keep not in ("shell", "clip"):
-            raise ValueError(f"keep must be 'shell' or 'clip'; got {keep!r}")
+        if keep not in KEEP_RULES:
+            raise ValueError(f"keep must be one of {', '.join(map(repr, KEEP_RULES))}; got {keep!r}")
         if keep == "clip" and curve == "uniform" and float(gap_range) != float(clip):
             raise ValueError("with keep='clip' the uniform range is the clip")
         temps = [float(t) for t in tail_temperatures]
@@ -439,7 +496,7 @@ class Encoder(_Stream):
 
     def _drain(self, final: bool):
         # the shell rule needs the plane after a slab; the clip rule looks at no neighbor
-        ahead = 1 if self.keep == "shell" else 0
+        ahead = 1 if self.keep != "clip" else 0
         while self._n >= self.slab + ahead or (final and self._n):
             block = self._take(min(self.slab, self._n))
             self._slab_of(block, self._next_plane())
@@ -465,6 +522,7 @@ class Encoder(_Stream):
         del lg, top0            # (K, slab) planes are the peak: each goes as soon as it is read
         z_full = _ordered_sum(torch.exp(-gaps)) if tail is not None else None
         z_temps = {t: _ordered_sum(torch.exp(-gaps / t)) for t in tails}
+        near = None             # voxels next to a boundary, where the runner-up is kept
         if self._fused is not None:
             # The same selection and order as the torch path below, in one kernel
             # (backends/metal_encode.py on MPS, backends/triton_encode.py on CUDA): topk and
@@ -473,6 +531,8 @@ class Encoder(_Stream):
             win_ext, halo_lo = winners()
             around = _winners_around(win_ext, halo_lo, zs)
             del win_ext
+            if self.keep == "shell+runner-up" and not exhaustive:
+                near = _near_a_boundary(around)
             idx, g_sel, kept = self._fused.select(gaps, around, win[0], N=N, exhaustive=exhaustive,
                                                   gap_range=self.gap_range, big=self._big,
                                                   clip=self.clip)
@@ -491,7 +551,14 @@ class Encoder(_Stream):
             idx, g_sel, kept = _select_and_order(gaps, win, winners, K, N, self.keep, exhaustive,
                                                  self.gap_range, self._big, self.clip)
             del gaps, win
-        if self.keep == "shell" and after is not None:
+            if self.keep == "shell+runner-up" and not exhaustive:
+                win_ext, halo_lo = winners()
+                near = _near_a_boundary(_winners_around(win_ext, halo_lo, zs))
+                del win_ext
+        if near is not None:
+            idx, g_sel, kept = _keep_runner_up(idx, g_sel, kept, near)
+            del near
+        if self.keep != "clip" and after is not None:
             self._prev_win = block[:, -1].float().argmax(0)
         r = (idx + 1).to(torch.int32)
         if N > 1:
@@ -556,10 +623,10 @@ TRITON_ENCODE = True
 
 def _fused_select(device, keep: str, N: int):
     """The select kernel when one applies to this encode, else None: Metal on MPS, Triton on
-    CUDA; the shell rule (0.2's clip rule stays on torch), and a depth the kernel's registers
+    CUDA; the shell rules (0.2's clip rule stays on torch), and a depth the kernel's registers
     hold."""
     kind = torch.device(device).type
-    if keep != "shell":
+    if keep == "clip":
         return None
     if kind == "mps" and METAL_ENCODE:
         from .backends import metal_encode as kernel
@@ -579,7 +646,7 @@ def _select_and_order(gaps, win, winners, K, N, keep, exhaustive, gap_range, big
     is halo (only the shell rule asks). Returns ``(idx, g_sel, kept)``, each ``(N, zs, Y, X)``: class indices in stored order, their
     true gaps, and whether each is kept. The fast paths above are held to this, byte for byte.
     """
-    if keep == "shell":
+    if keep != "clip":
         win_ext, halo_lo = winners()
         sh = _shell(win_ext, K, halo_lo, int(gaps.shape[1]))
         # Two (K, slab) planes live at the peak, which is what `torch.where(sh, gaps -
@@ -619,6 +686,11 @@ def _select_and_order(gaps, win, winners, K, N, keep, exhaustive, gap_range, big
     sh_sel = torch.gather(sh_sel, 0, perm)
     kept = torch.gather(kept, 0, perm)
     settle_ties(order_key, idx, N)
+    if keep == "shell+runner-up":
+        # settling moved class indices only. Between kept entries that is exact, their gaps
+        # being equal; the dropped tie at inf with different gaps, and _keep_runner_up reads those
+        del order_key, perm, sh_sel
+        g_sel = torch.gather(gaps, 0, idx)
     return idx, g_sel, kept
 
 

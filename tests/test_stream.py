@@ -26,7 +26,7 @@ FIELDS = {
     "blobby fp16": lambda K: logits(K=K, shape=(9, 7, 8), seed=K + 1, noise=0.4).half(),
     "ties": lambda K: ties(K, seed=K),
 }
-SETTINGS = [dict(), dict(depth=3), dict(depth=1), dict(keep="clip"),
+SETTINGS = [dict(), dict(depth=3), dict(depth=1), dict(keep="clip"), dict(keep="shell"),
             dict(tail_temperatures=(1.0, 4.0)), dict(tail_temperatures=(2.0,)), dict(with_tail=False)]
 
 

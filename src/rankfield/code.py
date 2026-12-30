@@ -13,9 +13,9 @@ byte constant for a byte-shuffling compressor.
 
 The byte -> gap map is a CURVE with a RANGE (format 0.3: ``log`` over 64 logits with a
 0.5-logit origin, fine near zero where boundaries live, coarse far out where nothing is
-decided) and the kept set is decided by a KEEP RULE (``shell``: every class that wins at
+decided) and the kept set is decided by a KEEP RULE (the shell: every class that wins at
 the voxel or at one of its 26 neighbors, with its true gap; then the closest non-winners
-within ``clip``; both while the planes last - what the depth cannot hold is dropped, and
+within ``clip``, and next to a boundary the runner-up even past it (``shell+runner-up``); all while the planes last - what the depth cannot hold is dropped, and
 what is dropped reads at ``-clip``, so the keep rule bounds the error rather than
 eliminating it: docs/format.md, "What the keep rule does not promise"). Format 0.2 stores are the special case ``uniform`` over
 ``clip`` with ``clip`` keeping; every decoder reads both through :func:`levels`.
@@ -37,6 +37,8 @@ FORMAT_VERSION = "0.4"
 GAP_UNIT = "logit"       # what gaps, levels, the clip and the range are measured in for a softmax head
 CLIP = 8.0               # non-winners farther behind than this are not kept
 DEFAULT_DEPTH = 6        # planes; the shell never needed more than 6 on real anatomy
+KEEP_RULES = ("shell+runner-up", "shell", "clip")    # what a writer may be asked for; readers need none of it
+DEFAULT_KEEP = "shell+runner-up"
 GAP_RANGE = 64.0         # the gap byte 1 stands for
 GAP_ORIGIN = 0.5         # the log curve's knee: below it the quantum is a few thousandths of a logit
 SUPPORT_MAX = 255        # 255 = tied with the winner
