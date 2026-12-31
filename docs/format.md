@@ -278,10 +278,11 @@ computes, and a test that compares the two cannot tell the rules apart.
 
 *Encoding is reproducible across devices, except the last unit of a support byte or a tail.*
 
-The RANK planes are exact on the CPU, MPS and CUDA. They are decided by COMPARISONS - which class wins, which is nearer, which survives the depth cut - and a
-comparison is exact even when the values feeding it are not, so the decisions do not inherit
-the backend's arithmetic. The depth cut breaks ties by class index and the tail sums in class
-order, so neither depends on a reduction order either.
+The RANK planes are exact on the CPU, MPS and CUDA. They are decided by COMPARISONS - which
+class wins, which is nearer, which survives the depth cut - and a comparison is exact even when
+the values feeding it are not, so the decisions do not inherit the backend's arithmetic. The
+depth cut breaks ties by class index and the tail sums in class order, so neither depends on a
+reduction order either.
 
 The SUPPORT planes are exact but for a rare last unit. The gap a byte stores is a subtraction,
 the same everywhere; the byte is `log1p()` of it, rounded (the log curve, above), and `log1p()`

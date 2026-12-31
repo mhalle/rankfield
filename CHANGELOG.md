@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.13 - 2026-12-31
+
 - **`margin()` and `decode_groups()` read stored gaps at their true value** instead of flooring
   them at the clip. The floor moved every surface toward the voxel midpoint where the logits
   change by more than the clip within a voxel: on ten real model runs, by up to 0.256 mm on
@@ -16,6 +18,9 @@
   to 0.32 %, for 3.6 % more bytes in ranks and support (0.3 to 10.5 % by run). **This changes
   the bytes `encode` writes**; `keep="shell"` writes the old ones exactly. The format stays 0.4:
   no stored byte changed meaning, and existing readers decode the new fields.
+- **docs/format.md no longer calls the support planes exact across devices.** The ranks are; a
+  support byte is a rounded `log1p()`, and 4 (MPS) and 51 (CUDA) of 30.0 M differed from the
+  CPU's by one unit. Nothing in the code changed for this.
 
 ## 0.3.12 - 2026-12-21
 
