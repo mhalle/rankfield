@@ -276,13 +276,19 @@ On the fields behind the table above the two disagree at 0.0000 % of voxels, so 
 is still a good check on the kernels - but it is not the definition of what the restore
 computes, and a test that compares the two cannot tell the rules apart.
 
-*Encoding is reproducible across devices, except the tail's last unit.*
+*Encoding is reproducible across devices, except the last unit of a support byte or a tail.*
 
-The RANK and SUPPORT planes are exact on the CPU, MPS and CUDA. They are decided by
-COMPARISONS - which class wins, which is nearer, which survives the depth cut - and a
+The RANK planes are exact on the CPU, MPS and CUDA. They are decided by COMPARISONS - which class wins, which is nearer, which survives the depth cut - and a
 comparison is exact even when the values feeding it are not, so the decisions do not inherit
 the backend's arithmetic. The depth cut breaks ties by class index and the tail sums in class
 order, so neither depends on a reduction order either.
+
+The SUPPORT planes are exact but for a rare last unit. The gap a byte stores is a subtraction,
+the same everywhere; the byte is `log1p()` of it, rounded (the log curve, above), and `log1p()`
+is the device's own, so a gap that lands almost exactly between two bytes can round either way.
+Measured over 30.0 M support bytes of synthetic fields (K 4 to 118, float32 and fp16): 4 differ
+between the CPU and an M2's MPS, and 51 between the CPU and an A10, each by one unit. The ranks
+differ nowhere.
 
 The TAIL plane is not exact, and cannot be. It quantizes a computed float into a uint16, and
 that float comes from `exp()`, which is the device's own. This is not a reduction-order

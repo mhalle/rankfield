@@ -79,8 +79,9 @@ It is an approximation, and the size of the error is measured rather than assert
 - A class kept at one corner and dropped at the next reads `−clip` there, above the truth, so
   it can win between corners. Lowering the floor makes this *worse*: the same floor is what
   carries the genuinely close candidates.
-- A store written on a GPU is not byte-identical to one from a CPU. Ranks and gaps are decided
-  by comparisons and are exact; the tail quantizes an `exp()`, which is the device's own.
+- A store written on a GPU is not byte-identical to one from a CPU. Ranks are decided
+  by comparisons and are exact; a gap's byte is a rounded `log1p()` and the tail a rounded `exp()`,
+  each the device's own, so either can differ in its last unit (the gaps in about 2 per million).
 
 The benchmark this still lacks is several real models, cases and spacings, each against its
 own logits.
