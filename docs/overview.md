@@ -33,7 +33,7 @@ Per voxel, `depth` planes deep:
 |---|---|---|
 | **depth** | 6 | planes per voxel = how many classes can be kept. The one knob that trades size for accuracy. On real anatomy the rule below never needed more than 6 of 118. |
 | **clip** | 8 logits | two jobs. At encode: a non-winner further behind than this is not worth keeping. At restore: the level a class reads at a corner where it is absent - an *upper* bound on how badly it trails, which is what lets a genuinely close class win. |
-| **keep** | `shell` | which classes get the planes: (1) every class winning at this voxel **or any of its 26 neighbors**, at its true gap however far behind; then (2) the rest within `clip`, closest first. The neighbor part matters because an interpolation stencil's eight corners are mutual neighbors - so a class that wins anywhere in the cell is present, with a real number, at every corner. |
+| **keep** | `shell+runner-up` | which classes get the planes: (1) every class winning at this voxel **or any of its 26 neighbors**, at its true gap however far behind; then (2) the rest within `clip`, closest first; then (3) next to a boundary, the runner-up even past `clip`, if a plane is free. The neighbor part matters because an interpolation stencil's eight corners are mutual neighbors - so a class that wins anywhere in the cell is present, with a real number, at every corner. |
 | **exhaustive** | derived | nothing was dropped, so no tail is needed to describe what was. |
 | **mode** | `ranked` | softmax head. `regions` is the sigmoid-head form: one signed byte per region, 128 exactly on the decision boundary, no ranks and no tail. |
 
@@ -74,13 +74,14 @@ It is an approximation, and the size of the error is measured rather than assert
   **0.0037 % of voxels differ**, worst structure 12th rib **+0.40 %** by volume. On synthetic
   fields built to stress the rule (12 classes, heavy noise): 0.94 % at depth 6, 0.15 % at
   depth 12, the plateau past that being byte quantization.
-- `ranks[1]` is **not** always the true runner-up - a shell class can evict a closer
-  non-winner - so `margin()` reports a lead over the nearest *kept* class, an upper bound.
+- `ranks[1]` is **not** always the true runner-up - where shell classes fill the planes one can evict a
+  closer non-winner - so `margin()` reports a lead over the nearest *kept* class, an upper bound.
 - A class kept at one corner and dropped at the next reads `−clip` there, above the truth, so
   it can win between corners. Lowering the floor makes this *worse*: the same floor is what
   carries the genuinely close candidates.
-- A store written on a GPU is not byte-identical to one from a CPU. Ranks and gaps are decided
-  by comparisons and are exact; the tail quantizes an `exp()`, which is the device's own.
+- A store written on a GPU is not byte-identical to one from a CPU. Ranks are decided
+  by comparisons and are exact; a gap's byte is a rounded `log1p()` and the tail a rounded `exp()`,
+  each the device's own, so either can differ in its last unit (the gaps in about 2 per million).
 
 The benchmark this still lacks is several real models, cases and spacings, each against its
 own logits.

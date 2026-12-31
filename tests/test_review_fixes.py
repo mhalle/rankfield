@@ -33,7 +33,6 @@ class TestMarginFloors:
         assert lone.any(), "the fixture must contain lone winners"
         m = rf.margin(code, 0)
         assert np.all(m[lone] == code.clip), "the sentinel byte is not a level"
-        assert np.all(np.abs(m) <= code.clip), "the rendering field is bounded by the clip"
 
     def test_margin_and_decode_groups_agree_where_they_once_could_not(self):
         code = rf.encode(_lone_and_shell(), depth=3)
@@ -46,7 +45,7 @@ class TestMarginFloors:
         shell = (code.ranks[1] == 2) & (rf.levels(code.meta)[code.support[0]] > code.clip)
         assert shell.any(), "the fixture must store a shell class beyond the clip"
         assert np.all(d[shell] < -code.clip), "the restore field reads the true level"
-        assert np.all(rf.margin(code, 1)[shell] == -code.clip), "the rendering field floors it"
+        np.testing.assert_array_equal(rf.margin(code, 1)[shell], d[shell])   # and so does the margin
 
 
 class TestEncodingIsTheSameEverywhere:

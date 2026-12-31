@@ -52,6 +52,13 @@ def margin(code: RankField, channel: int) -> np.ndarray:
     outside, ``-clip`` where the channel is absent. The field to render and mesh; NOT the
     field to restore from (see :func:`deficit`).
 
+    Stored gaps are read at their TRUE value, past the clip too. A surface sits where the
+    margin crosses zero between two voxels, so it moves if either end is cut off: flooring
+    at ``-clip`` pulled it toward the voxel midpoint wherever the logits change by more than
+    the clip in a voxel, and discarded what the shell rule stores those gaps for. For a
+    field bounded by the clip (a color ramp, a byte texture) take
+    ``np.clip(m, -clip, clip)``; :func:`decode_groups`' ``quantize`` does.
+
     The lead is measured against the nearest class the encoding KEPT, so it is an upper
     bound on the true lead: where a closer competitor lost the depth cut to a shell class,
     this reads high (docs/format.md, "What the keep rule does not promise").
@@ -68,14 +75,13 @@ def margin(code: RankField, channel: int) -> np.ndarray:
         out = (q - ZERO_LEVEL) / (SUPPORT_MAX - ZERO_LEVEL) * clip
         out[q == 0] = -clip
         return out
-    return _field(code, channel, floor=True)
+    return _field(code, channel)
 
 
-def _field(code: RankField, channel: int, *, floor: bool, winner: float | None = None) -> np.ndarray:
+def _field(code: RankField, channel: int, *, winner: float | None = None) -> np.ndarray:
     """The channel's level at every voxel: the nearest kept competitor's gap where it wins,
-    minus its own gap where it trails, ``-clip`` where it is unnamed. ``floor`` clamps every stored level to
-    the clip as well - the rendering field, where the clip is the range of what is shown -
-    while the restore field keeps a shell class at its true gap (format.md, "The restore").
+    minus its own gap where it trails, ``-clip`` where it is unnamed. A stored level is never
+    clamped: a shell class reads at its true gap (format.md, "The two fields").
     A winner whose runner-up is unnamed (support byte 0, the sentinel) leads by AT LEAST the
     clip: that byte is not a level and must never be read as one - ``levels[0]`` is the
     curve's far end, 64 logits under the default log byte, not 8. ``winner``, when given, is
@@ -92,17 +98,13 @@ def _field(code: RankField, channel: int, *, floor: bool, winner: float | None =
         out[sel] = winner
     elif first is not None:
         s0 = first[sel]
-        lead = lut[s0]
-        if floor:
-            lead = np.minimum(lead, clip)
-        out[sel] = np.where(s0 == 0, np.float32(clip), lead)
+        out[sel] = np.where(s0 == 0, np.float32(clip), lut[s0])
     else:
         out[sel] = clip
     for j in range(1, code.ranks.shape[0]):
         sel = _plane(code.ranks, j) == want
         sup = first if j == 1 else _plane(code.support, j - 1)
-        level = -lut[sup[sel]]
-        out[sel] = np.maximum(level, -clip) if floor else level
+        out[sel] = -lut[sup[sel]]
     return out
 
 
@@ -118,7 +120,7 @@ def deficit(code: RankField, channel: int) -> np.ndarray:
     if code.meta.get("mode") == "regions":
         return margin(code, channel)
     _host(code, "deficit")
-    return _field(code, channel, floor=False, winner=0.0)
+    return _field(code, channel, winner=0.0)
 
 
 def to_device(code: RankField, device) -> RankField:
@@ -142,9 +144,9 @@ def decode_groups(code: RankField, groups, *, device=None, quantize: bool = Fals
     non-members yields the union's own margin ``m_S = d_S - d_notS`` exactly - not the max of
     member margins, which would put a surface at every internal boundary the group dissolves.
     Disjoint groups take a byte-valued fast path, bit-identical to the general one.
-    ``quantize`` returns uint8 with 128 on the boundary and 0 reserved as absent. Levels are
-    floored at ``-clip``: a shell class recorded 30 logits behind reads as ``-clip`` here,
-    because this is the rendering field (the restore reads the true level).
+    Levels are the true stored gaps, as in :func:`margin`; a side no kept class is on reads
+    ``-clip``. ``quantize`` returns uint8 with 128 on the boundary, 0 reserved as absent and
+    the margin clamped to the clip - the one bounded form, for a texture.
     """
     clip = code.clip
     K = code.classes
@@ -185,17 +187,21 @@ def decode_groups(code: RankField, groups, *, device=None, quantize: bool = Fals
     if disjoint and G:
         out = _decode_disjoint(ranks, sup, owner, G, shape, clip, lut, dev)
         return _quantize_margin(out, clip) if quantize else out
-    d_in = torch.full((G,) + shape, -clip, dtype=torch.float32, device=dev)
-    d_out = torch.full((G,) + shape, -clip, dtype=torch.float32, device=dev)
-    floor = torch.tensor(-clip, dtype=torch.float32, device=dev)
+    # -inf is "no kept class on this side" while the planes are read: the clip cannot stand in
+    # for it, because a stored class may trail by more than the clip
+    none = torch.tensor(float("-inf"), dtype=torch.float32, device=dev)
+    d_in = torch.full((G,) + shape, float("-inf"), dtype=torch.float32, device=dev)
+    d_out = torch.full((G,) + shape, float("-inf"), dtype=torch.float32, device=dev)
     for j in range(ranks.shape[0]):
         rj = ranks[j].long()
         present = rj != 0
         level = torch.zeros(shape, dtype=torch.float32, device=dev) if j == 0 else -lut[sup[j - 1].long()]
         mine = memb[:, rj]
-        torch.maximum(d_in, torch.where(mine & present, level, floor), out=d_in)
-        torch.maximum(d_out, torch.where(~mine & present, level, floor), out=d_out)
+        torch.maximum(d_in, torch.where(mine & present, level, none), out=d_in)
+        torch.maximum(d_out, torch.where(~mine & present, level, none), out=d_out)
         del rj, present, level, mine
+    for d in (d_in, d_out):
+        d.masked_fill_(torch.isneginf(d), -clip)
     out = d_in.sub_(d_out)
     return _quantize_margin(out, clip) if quantize else out
 
@@ -225,8 +231,11 @@ def _decode_disjoint(ranks, sup, owner, G, shape, clip, lut, dev):
         other = present & (gj != g0) & has
         out_b = torch.where(other, torch.maximum(out_b, s), out_b)
 
-    def level(b):                       # floored at -clip, as the general path's max does
-        return torch.maximum(-lut[b.long()], torch.tensor(-clip, dtype=torch.float32, device=dev))
+    table = -lut
+    table[0] = -clip                    # byte 0 is the sentinel, not a level: nothing kept here
+
+    def level(b):
+        return table[b.long()]
     out = torch.empty((G, V), dtype=torch.float32, device=dev)
     lv_out = level(out_b)
     for g in range(G):

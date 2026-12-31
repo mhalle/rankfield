@@ -89,7 +89,7 @@ class _Count:
 @pytest.mark.parametrize("dev", devices())
 @pytest.mark.parametrize("field", FIELDS)
 @pytest.mark.parametrize("K", [1, 2, 3, 5, 8])
-@pytest.mark.parametrize("keep", ["shell", "clip"])
+@pytest.mark.parametrize("keep", ["shell+runner-up", "shell", "clip"])
 def test_the_exhaustive_shortcut_stores_what_the_general_path_stores(monkeypatch, dev, field,
                                                                     K, keep):
     lg = FIELDS[field](K).to(dev)

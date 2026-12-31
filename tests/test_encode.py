@@ -47,7 +47,7 @@ class TestPlanes:
         code = rf.encode(lg, depth=3)
         for k in ("version", "gap_unit", "gap_curve", "gap_range", "gap_origin", "keep", "tail_max"):
             assert k in code.meta
-        assert code.meta["version"] == rf.FORMAT_VERSION and code.meta["keep"] == "shell"
+        assert code.meta["version"] == rf.FORMAT_VERSION and code.meta["keep"] == "shell+runner-up"
         assert code.tail.dtype == np.uint16
         full = rf.encode(logits(K=4), depth=4)
         assert full.tail is None and full.meta["tail_max"] is None
@@ -120,7 +120,9 @@ class TestSlab:
 
     @pytest.mark.parametrize("K,depth,temps,keep", [
         (5, 6, (1.0,), "shell"), (2, 6, (1.0,), "shell"), (12, 4, (1.0, 2.0, 4.0), "shell"),
-        (40, 6, (1.0,), "shell"), (12, 12, (1.0,), "shell"), (12, 6, (1.0,), "clip")])
+        (40, 6, (1.0,), "shell"), (12, 12, (1.0,), "shell"), (12, 6, (1.0,), "clip"),
+        *((K, d, t, "shell+runner-up") for K, d, t in ((5, 6, (1.0,)), (2, 6, (1.0,)), (12, 4, (1.0, 2.0, 4.0)),
+                                                       (12, 2, (1.0,)), (40, 6, (1.0,)), (12, 12, (1.0,))))])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
     def test_the_counted_peak_stays_within_the_bound(self, K, depth, temps, keep, dtype):
         """What the encoder's ops allocate, counted while alive: the peak is under slab_bytes
