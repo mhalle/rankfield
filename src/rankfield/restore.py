@@ -5,8 +5,16 @@ voxels around it (a class stored nowhere in the stencil interpolates to exactly 
 below any stored one), so the restore per voxel is: gather the eight corners' planes,
 interpolate the DEFICIT of each candidate (zero where it won, minus its gap where it
 trailed, minus the clip where it is not stored), take the largest. Cells whose eight
-corners share a winner take it outright. With the ``shell`` keep rule every class that
-wins at any corner is stored at every corner, so the floor never decides a winner.
+corners share a winner take it outright.
+
+*A class some corner does not store* reads at the floor there, which is above the truth
+wherever it trails by more than the clip, so it can win between two other classes that are far
+apart: small false pieces. ``absent="bar"`` lets a class win in a cell only where every corner
+of any weight stores it, or where it is the stored winner at one of them. A field written with
+the ``contenders`` rule stores what could win at every corner, so nothing true is lost by that
+but where its planes were full, and it is restored that way by default (``absent="auto"``). Other
+fields are restored as before (``absent="floor"``): barring rids them of the false pieces too, but
+hides some small true ones, so it has to be asked for.
 
 *Ties.* Two candidates that tie after interpolation (the byte quantum can make one) are
 ordered by the weight of the corners where each is the stored winner, then by class index;
@@ -51,7 +59,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ._torch import torch
-from .code import Part, levels
+from .code import CONTENDERS, Part, levels
 from .frame import Frame
 from .geometry import Geometry
 from .grid import Grid
@@ -184,10 +192,21 @@ def roi_of(parts, extents, grid_out: Grid, *, halo: int = 1, world: Geometry | N
 
 # ----------------------------------------------------------------------------------------
 
+def _bars(part: Part, absent: str) -> bool:
+    """Whether a class some corner does not store is barred from winning there."""
+    return part.field.meta.get("keep") == CONTENDERS if absent == "auto" else absent == "bar"
+
+
 def restore(parts, *, grid="input", interp: str = "linear", roi=None, device=None,
-            slab_voxels: int = 1 << 20, progress=None) -> Restored:
+            slab_voxels: int = 1 << 20, progress=None, absent: str = "auto") -> Restored:
     """Labels on ``grid`` from ``parts`` (in paint order). ``roi`` is an output-index box
-    ``((z0, z1), (y0, y1), (x0, x1))``, half-open; only that box is computed and returned."""
+    ``((z0, z1), (y0, y1), (x0, x1))``, half-open; only that box is computed and returned.
+    ``absent`` says what a class that some corner does not store may do in a linear restore:
+    ``"floor"``, win as if it trailed by the clip there; ``"bar"``, win only if it wins at a
+    corner; ``"auto"``, ``"bar"`` for a part written with the ``contenders`` rule and ``"floor"``
+    for any other."""
+    if absent not in ("auto", "floor", "bar"):
+        raise ValueError(f"absent must be 'auto', 'floor' or 'bar'; got {absent!r}")
     if interp not in ("linear", "nearest"):
         raise ValueError(f"interp must be 'linear' or 'nearest'; got {interp!r}")
     parts = list(parts)
@@ -221,7 +240,8 @@ def restore(parts, *, grid="input", interp: str = "linear", roi=None, device=Non
         raise ValueError(f"a label of {max_label} does not fit uint16")
     dtype = np.uint8 if max_label < 256 else np.uint16
     maps = [_world_map(p, world) if world is not None else None for p in parts]
-    gpu = (interp == "linear" and _gpu_kernel(dev, parts)
+    # the kernels read an absent class at the floor; barring one is the torch path's
+    gpu = (interp == "linear" and not any(_bars(p, absent) for p in parts) and _gpu_kernel(dev, parts)
            and all(m is None or isinstance(m, Mapping) for m in maps))
     if gpu:
         out_t = torch.zeros(out_shape, dtype=torch.uint8 if dtype is np.uint8 else torch.uint16, device=dev)
@@ -237,10 +257,10 @@ def restore(parts, *, grid="input", interp: str = "linear", roi=None, device=Non
         target = out if out is not None else out_t
         if isinstance(maps[n_part], Affine):
             _affine_part(p, maps[n_part], box, interp, target, paint=len(parts) > 1, dev=dev,
-                         slab_voxels=slab_voxels)
+                         slab_voxels=slab_voxels, bar=_bars(p, absent))
         else:
             _restore_part(p, grid_out, box, interp, target, paint=len(parts) > 1, dev=dev,
-                          slab_voxels=slab_voxels, gpu=gpu, mapping=maps[n_part])
+                          slab_voxels=slab_voxels, gpu=gpu, mapping=maps[n_part], bar=_bars(p, absent))
     if gpu:
         out = out_t.cpu().numpy()
     if world is not None:
@@ -298,7 +318,7 @@ def _checked_lut(f, out):
 
 
 def _restore_part(part: Part, grid_out: Grid, box, interp, out, *, paint, dev, slab_voxels, gpu,
-                  mapping=None):
+                  mapping=None, bar=False):
     f = part.field
     lut_np = _checked_lut(f, out)
     clip = f.clip
@@ -320,7 +340,7 @@ def _restore_part(part: Part, grid_out: Grid, box, interp, out, *, paint, dev, s
     if gpu:
         _restore_part_gpu(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev)
         return
-    _restore_part_torch(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev, slab_voxels, interp)
+    _restore_part_torch(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev, slab_voxels, interp, bar)
 
 
 def _restore_part_gpu(R, S, shifted, lut_np, lut_levels, clip, out_t, paint, dev):
@@ -334,7 +354,7 @@ def _restore_part_gpu(R, S, shifted, lut_np, lut_levels, clip, out_t, paint, dev
     runner(Rt, St, out_t, tables, lut_np, levels=lut_levels, clip=clip, paint=paint)
 
 
-def _restore_part_torch(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev, slab_voxels, interp):
+def _restore_part_torch(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev, slab_voxels, interp, bar=False):
     lut = torch.as_tensor(lut_np, device=dev)
     lv = torch.from_numpy(lut_levels).to(dev)
     N = R.shape[0]
@@ -370,7 +390,8 @@ def _restore_part_torch(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev
         best = win[0].clone()
         hard = (~uniform & valid).nonzero(as_tuple=True)[0]
         if hard.numel() and interp == "linear":
-            best[hard] = _decide(Rt, St, [c[hard] for c in corners], [w[hard] for w in weights], N, clip, lv)
+            best[hard] = _decide(Rt, St, [c[hard] for c in corners], [w[hard] for w in weights], N, clip, lv,
+                                 bar)
         lab = lut[(best - 1).clamp(min=0)]
         keep = valid & (best != 1) if paint else valid
         lab = lab.reshape(zb - za, ny_out, nx_out).cpu().numpy()
@@ -386,7 +407,7 @@ def _axis_coords(c, n_src: int, interp: str):
     return valid, i0, i1, f.astype(np.float32)
 
 
-def _affine_part(part: Part, aff: Affine, box, interp, out, *, paint, dev, slab_voxels):
+def _affine_part(part: Part, aff: Affine, box, interp, out, *, paint, dev, slab_voxels, bar=False):
     """``_restore_part`` for a map with rotation or shear: the same corners, weights and
     decision, from coordinates computed per output voxel instead of per axis."""
     f = part.field
@@ -442,7 +463,7 @@ def _affine_part(part: Part, aff: Affine, box, interp, out, *, paint, dev, slab_
         hard = (~uniform & valid).nonzero(as_tuple=True)[0]
         if hard.numel() and interp == "linear":
             best[hard] = _decide(Rt, St, [k[hard] for k in corners], [w[hard] for w in weights], N,
-                                 f.clip, lv)
+                                 f.clip, lv, bar)
         lab = lut[(best - 1).clamp(min=0)]
         keep = valid & (best != 1) if paint else valid
         shape = (zb - za, ny, nx)
@@ -452,10 +473,11 @@ def _affine_part(part: Part, aff: Affine, box, interp, out, *, paint, dev, slab_
         out[za - z0:zb - z0] = np.where(keep, lab.astype(out.dtype), sl if paint else 0)
 
 
-def _decide(R, S, corners, weights, N, clip, lv):
+def _decide(R, S, corners, weights, N, clip, lv, bar=False):
     """The argmax of the interpolated deficit over every class stored at any corner; ties to
     the candidate with more winner mass, then the lower index (the kernels do the same, in
-    the same order of operations)."""
+    the same order of operations). With ``bar``, a class that a corner of any weight does not
+    store is out, unless it wins at another; a corner of no weight has no say."""
     Vh = corners[0].numel()
     dev = R.device
     cls = [[R[j][c].to(torch.int32) for j in range(N)] for c in corners]
@@ -471,12 +493,21 @@ def _decide(R, S, corners, weights, N, clip, lv):
             live = cand != 0
             val = torch.zeros(Vh, device=dev)
             mass = torch.zeros(Vh, device=dev)
+            lacking = torch.zeros(Vh, dtype=torch.bool, device=dev)
             for q2 in range(8):
                 d = floor
+                held = torch.zeros(Vh, dtype=torch.bool, device=dev) if bar else None
                 for j2 in range(N):
-                    d = torch.where(cls[q2][j2] == cand, lvl[q2][j2], d)
+                    same = cls[q2][j2] == cand
+                    d = torch.where(same, lvl[q2][j2], d)
+                    if bar:
+                        held |= same
+                if bar:
+                    lacking |= ~held & (weights[q2] > 0)
                 val = val + weights[q2] * d
                 mass = mass + weights[q2] * (cls[q2][0] == cand).to(torch.float32)
+            if bar:
+                live = live & (~lacking | (mass > 0))
             val = torch.where(live, val, torch.full_like(val, -float("inf")))
             better = val > best_val
             tie = (val == best_val) & ((mass > best_mass) | ((mass == best_mass) & (cand < best_cls)))

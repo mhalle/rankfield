@@ -10,6 +10,10 @@ class wins within the 26 neighbors - the runner-up is kept too, past the clip if
 a plane is free. The winner's margin is its lead over the runner-up, and without it that lead
 was read off a farther class: see :func:`_keep_runner_up`.
 
+``shell+runner-up+contenders`` adds one more: a class that could win in a cell some corner of
+which does not keep it is kept there too, while planes are free, so that the restore reads it at
+its true gap and not at the floor: see :mod:`~rankfield.contend`.
+
 Why: a class dropped by the clip is floored at ``-clip`` by the restore, an UPPER bound on
 its deficit, which over-credits it exactly where it matters - thin structures grew (a 12th
 rib by 19 %). Carrying the neighbors' winners narrows that, because a class that wins at
@@ -42,8 +46,11 @@ from collections.abc import Sequence
 import numpy as np
 
 from ._torch import torch
-from .code import (CLIP, DEFAULT_DEPTH, DEFAULT_KEEP, FORMAT_VERSION, GAP_ORIGIN, GAP_RANGE, GAP_UNIT, KEEP_RULES,
-                   SUPPORT_MAX, TAIL_MAX, ZERO_LEVEL, RankField, byte_of_gap, rank_dtype)
+from .code import (CLIP, CONTENDERS, DEFAULT_DEPTH, DEFAULT_KEEP, FORMAT_VERSION, GAP_ORIGIN, GAP_RANGE,
+                   GAP_UNIT, KEEP_RULES, SUPPORT_MAX, TAIL_MAX, ZERO_LEVEL, RankField, byte_of_gap, rank_dtype)
+from .contend import PASSES, Pass, Planes
+
+_RUNNER_UP = ("shell+runner-up", CONTENDERS)        # the rules that keep it next to a boundary
 
 
 def _check(logits) -> torch.Tensor:
@@ -280,8 +287,9 @@ def encode(logits: torch.Tensor, *, depth: int = DEFAULT_DEPTH, clip: float = CL
            tail_temperatures: Sequence[float] = (1.0,)) -> RankField:
     """``(K, Z, Y, X)`` logits -> :class:`RankField`.
 
-    ``keep`` is ``"shell+runner-up"``, ``"shell"`` (format 0.3: without the runner-up past the
-    clip next to a boundary) or ``"clip"`` (0.2's rule: within the clip only);
+    ``keep`` is ``"shell+runner-up"``, ``"shell+runner-up+contenders"`` (also what could win
+    between samples, so that no class wins there by being read at the floor), ``"shell"``
+    (format 0.3: without the runner-up past the clip next to a boundary) or ``"clip"`` (0.2's rule: within the clip only);
     ``curve`` ``"log"`` or ``"uniform"``; with ``keep="clip"``, ``curve="uniform"`` and
     ``gap_range=clip`` the bytes are format 0.2's. ``slab`` is the z planes encoded at once,
     a positive integer; left as None it is sized so the working set (:func:`slab_bytes`)
@@ -437,7 +445,9 @@ class Encoder(_Stream):
     the first plane the previous plane's, which the encoder keeps. Only the compact planes go
     to the host. ``planes``, if known, lets the output be allocated once; the slab is sized by
     ``memory_budget`` as :func:`encode`'s, and the planes held while a slab fills (at most a
-    slab and one plane, the caller's own tensors) are outside that budget.
+    slab and one plane, the caller's own tensors) are outside that budget. So is what the
+    ``contenders`` rule needs: a copy of two planes of logits, and 64 MiB to work in. Its planes
+    are written two later than they would be.
     """
 
     def __init__(self, *, depth: int = DEFAULT_DEPTH, clip: float = CLIP, keep: str = DEFAULT_KEEP,
@@ -493,6 +503,9 @@ class Encoder(_Stream):
         self._big = self.gap_range + 1.0
         self._fused = _fused_select(device, self.keep, N)
         self._prev_win = None                # the last encoded plane's winners: the next slab's halo
+        self._written = 0                    # planes written; behind self._z while the passes wait
+        self._passes = ([Pass(K, self.clip, self.gap_range) for _ in range(PASSES)]
+                        if self.keep == CONTENDERS and not exhaustive else [])
 
     def _drain(self, final: bool):
         # the shell rule needs the plane after a slab; the clip rule looks at no neighbor
@@ -500,12 +513,14 @@ class Encoder(_Stream):
         while self._n >= self.slab + ahead or (final and self._n):
             block = self._take(min(self.slab, self._n))
             self._slab_of(block, self._next_plane())
+        if final and self._passes:
+            self._settle(None, final=True)
 
     def _slab_of(self, block: torch.Tensor, after):
         """Encode ``block`` (K, zs, Y, X), the planes ``[self._z, self._z + zs)``; ``after`` is the
         plane that follows it, or None at the end of the volume."""
-        K, N, exhaustive, meta = self.K, self.N, self.exhaustive, self.meta
-        z0, zs = self._z, int(block.shape[1])
+        K, N, exhaustive = self.K, self.N, self.exhaustive
+        zs = int(block.shape[1])
         tail, tails = self._tail, self._tails
 
         def winners():
@@ -531,7 +546,7 @@ class Encoder(_Stream):
             win_ext, halo_lo = winners()
             around = _winners_around(win_ext, halo_lo, zs)
             del win_ext
-            if self.keep == "shell+runner-up" and not exhaustive:
+            if self.keep in _RUNNER_UP and not exhaustive:
                 near = _near_a_boundary(around)
             idx, g_sel, kept = self._fused.select(gaps, around, win[0], N=N, exhaustive=exhaustive,
                                                   gap_range=self.gap_range, big=self._big,
@@ -551,7 +566,7 @@ class Encoder(_Stream):
             idx, g_sel, kept = _select_and_order(gaps, win, winners, K, N, self.keep, exhaustive,
                                                  self.gap_range, self._big, self.clip)
             del gaps, win
-            if self.keep == "shell+runner-up" and not exhaustive:
+            if self.keep in _RUNNER_UP and not exhaustive:
                 win_ext, halo_lo = winners()
                 near = _near_a_boundary(_winners_around(win_ext, halo_lo, zs))
                 del win_ext
@@ -560,6 +575,28 @@ class Encoder(_Stream):
             del near
         if self.keep != "clip" and after is not None:
             self._prev_win = block[:, -1].float().argmax(0)
+        masses = ([z_full] if tail is not None else []) + [z_temps[t] for t in tails]
+        self._z += zs
+        planes = Planes(idx, g_sel, kept, masses, [block] if self._passes else [])
+        del idx, g_sel, kept, masses, z_full, z_temps
+        self._settle(planes, final=False)
+
+    def _settle(self, planes, final: bool):
+        """``planes`` through the contenders' passes, if any, and out. Each pass holds
+        a plane back for the next; ``final`` lets them go."""
+        for p in self._passes:
+            planes = p.put(planes, final)
+            if planes is None and not final:
+                return
+        if planes is not None:
+            self._write(planes)
+
+    def _write(self, planes: Planes):
+        """The selection of some planes as the stored bytes, after those written before."""
+        idx, g_sel, kept, z0, N, meta = planes.idx, planes.gaps, planes.kept, self._written, self.N, self.meta
+        tail, tails, masses = self._tail, self._tails, list(planes.masses)
+        z_full = masses.pop(0) if tail is not None else None
+        z_temps = dict(zip(tails, masses))
         r = (idx + 1).to(torch.int32)
         if N > 1:
             sup = byte_of_gap(g_sel[1:], meta).round()
@@ -591,7 +628,7 @@ class Encoder(_Stream):
             t = ((z_t - _ordered_sum(kept_t)) / z_t).clamp(0, 1)
             self._max_tails[temp] = max(self._max_tails[temp], float(t.max()))
             arr.write(z0, (t * TAIL_MAX).round().cpu().numpy().astype(np.uint16))
-        self._z += zs
+        self._written += int(idx.shape[1])
 
     def _result(self) -> RankField:
         K, Y, X = self._shape
@@ -686,7 +723,7 @@ def _select_and_order(gaps, win, winners, K, N, keep, exhaustive, gap_range, big
     sh_sel = torch.gather(sh_sel, 0, perm)
     kept = torch.gather(kept, 0, perm)
     settle_ties(order_key, idx, N)
-    if keep == "shell+runner-up":
+    if keep in _RUNNER_UP:
         # settling moved class indices only. Between kept entries that is exact, their gaps
         # being equal; the dropped tie at inf with different gaps, and _keep_runner_up reads those
         del order_key, perm, sh_sel

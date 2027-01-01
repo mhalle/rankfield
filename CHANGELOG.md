@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A remedy for false pieces between samples**, off by default. A class a voxel does not store reads
+  at the clip there however far behind it is, so it could win between two other classes that are far
+  apart. `keep="shell+runner-up+contenders"` also keeps a class wherever it comes near winning in a
+  cell, and `restore(absent=...)` says whether a class some corner lacks may win: `"bar"` no,
+  `"floor"` as before, `"auto"` (the default) `"bar"` for fields written with the new rule only. On
+  12 CTs, 480 false pieces became 14, all single voxels, for 1 % more bytes; docs/format.md,
+  "Contenders". What `encode` writes by default, and how existing fields restore, do not change. Runs
+  on every device through torch; the Metal and CUDA kernels do not have it yet.
+
 ## 0.3.13 - 2026-12-31
 
 - **`margin()` and `decode_groups()` read stored gaps at their true value** instead of flooring

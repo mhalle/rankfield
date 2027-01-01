@@ -37,7 +37,10 @@ FORMAT_VERSION = "0.4"
 GAP_UNIT = "logit"       # what gaps, levels, the clip and the range are measured in for a softmax head
 CLIP = 8.0               # non-winners farther behind than this are not kept
 DEFAULT_DEPTH = 6        # planes; the shell never needed more than 6 on real anatomy
-KEEP_RULES = ("shell+runner-up", "shell", "clip")    # what a writer may be asked for; readers need none of it
+#: What a writer may be asked for. A restore asks one thing of it: whether the classes that could
+#: win between samples were kept at all of them (``CONTENDERS``).
+CONTENDERS = "shell+runner-up+contenders"
+KEEP_RULES = (CONTENDERS, "shell+runner-up", "shell", "clip")
 DEFAULT_KEEP = "shell+runner-up"
 GAP_RANGE = 64.0         # the gap byte 1 stands for
 GAP_ORIGIN = 0.5         # the log curve's knee: below it the quantum is a few thousandths of a logit

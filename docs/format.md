@@ -32,7 +32,7 @@ Per part, the block that gives the bytes meaning:
 | `gap_unit` | `logit` | what gaps, levels, the clip and the range are measured in |
 | `gap_curve`, `gap_range`, `gap_origin` | `log`, 64, 0.5 | the byte -> gap map, see below |
 | `clip` | 8 | non-winners farther behind than this are not kept; the restore's floor |
-| `keep` | `shell+runner-up` | the keep rule, see below; a record of how the planes were chosen, which no reader needs |
+| `keep` | `shell+runner-up` | the keep rule, see below; a record of how the planes were chosen. No reader needs it to decode; a restore asks it one thing, see "Contenders" |
 | `support_max`, `rank_sentinel`, `tail_max` | 255, 0, 65535 | constants of the format |
 | `tail_temperatures` | `[1.0]` | the temperatures a tail plane was written at (0.4) |
 | `max_tail_at_temperature` | | the largest dropped fraction at each of those, same order (0.4) |
@@ -70,7 +70,7 @@ differing voxels and 6-11 % off the bytes at range 16, and left the structure-le
 exactly where uniform had it); it is what makes a range of 64 affordable, and the range
 is what the keep rule below needs.
 
-## The keep rule: shell, and the runner-up
+## The keep rule: shell, the runner-up, and contenders
 
 Kept at a voxel, in this order, until the planes are full:
 
@@ -124,6 +124,48 @@ two, of which `shell` had 218 as the logits do and `shell+runner-up` 390.
 That is one anatomy at one spacing. A 27-voxel neighborhood can hold 27 distinct winners,
 and how close a real model comes to that is a property of the model, not of the format.
 
+### Contenders
+
+`keep="shell+runner-up+contenders"` adds a fourth rule, off by default. An absent class reads
+`-clip`, which is above the truth wherever it trails by more. Where two other classes meet, each
+far behind on the other's side, a class kept at one corner of the cell and absent at another can
+win between them for no other reason, and a small false piece appears, often far from the
+structure it names.
+
+4. In a cell whose corners have different winners, a class kept at some corner that comes within
+   1 logit of winning, as a reader would read it, is kept at every corner at its true gap, if a
+   plane is free: nearest first, evicting nothing. Twice over, since a class added at one voxel is
+   a candidate in the cells around it.
+
+The cell is read at 5 places along each axis. The gaps are rounded to whole steps first and the
+weights are whole 64ths, so the sums are exact in any order and the ranks stay equal between
+devices. The rule needs two more planes ahead, so a stream writes two planes later.
+
+The restore does the other half. In a field written this way a class wins in a cell only where
+every corner of any weight stores it, or where it is the stored winner at one of them
+(`restore(absent="bar")`, which `"auto"` picks for these fields). Neither half is enough alone: the
+passes can push a false piece one cell on, and barring by itself hides small true pieces.
+
+Measured against the models' own logits, TotalSegmentator `total_fast` on 12 CTs, on each scan's
+own grid. A false piece is a connected piece of a structure with no voxel of it in the labels of
+the full logits; a lost one is the reverse:
+
+| | bytes | false pieces | lost pieces | worst structure's mean surface error |
+|---|---|---|---|---|
+| `shell+runner-up` | 1 | 480 | 8 | 0.613 mm |
+| the same, clip 12 | 1.19 | 71 | 8 | 0.008 mm |
+| the same, clip 16 | 1.67 | 18 | 8 | 0.008 mm |
+| the same, `absent="bar"` | 1 | 13 | 56 | 0.046 mm |
+| contenders, `absent="floor"` | 1.01 | 30 | 8 | 0.039 mm |
+| **contenders, `absent="bar"`** | **1.01** | **14** | **8** | **0.008 mm** |
+
+The 14 left are single voxels and are there at every clip; the floor made none of them. That is one
+model; MR and other models have not been measured. The numbers are from a trial of the rule outside
+this repository. On one of the 12 scans this code gives the trial's counts exactly.
+
+An older reader decodes these fields and restores them at the floor, the fifth row. No byte changed
+meaning, so the version did not change.
+
 ## What the keep rule does not promise
 
 The shell rule narrows the floor's bias. It does not bound it. Three things are easy to read
@@ -149,7 +191,8 @@ dropped at the next reads `-clip` there, so the interpolation sees it far above 
 it can win between the corners. This is the 0.2 bias, narrowed to the corners where a class
 crosses the clip rather than removed. With logits `A = [0, -40]`, `B = [-40, 0]`, `C = [-1,
 -100]` on two adjacent voxels and enough other classes to fill the depth, the true
-interpolated argmax 40 % along is A, and the restore returns C.
+interpolated argmax 40 % along is A, and the restore returns C. This is what makes false pieces;
+"Contenders" above is the remedy.
 
 ### Measured
 
@@ -236,7 +279,10 @@ subtraction; `decode_groups(quantize=True)` does, and its bytes did not change.
 Per output voxel: the candidates are the classes stored at the eight corners; each
 candidate's deficit is blended with the eight trilinear weights (zero where it won, minus
 its level where it trailed, minus the clip where absent); the largest wins. Cells whose
-eight corners share a winner take it outright.
+eight corners share a winner take it outright. With `absent="bar"`, a class that a corner of any
+weight does not store is no candidate unless it is the stored winner at another; see "Contenders".
+The Metal and CUDA kernels do not have this rule yet, and such a restore takes the torch path on
+their devices.
 
 *Ties.* Equal float32 sums - the byte quantum makes them - go to the candidate with more
 winner mass (the weight of the corners where it is rank 0), then to the lower class index.
