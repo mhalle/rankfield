@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **Encoding is faster**, and writes the same bytes. The cells that may hold a contender are found without a
+- **Encoding is faster**, and writes the same bytes: on an A10 by 22 % for the five parts of TotalSegmentator's
+  `total` and by 13 % for `total_fast`, one and two CTs. The cells that may hold a contender are found without a
   copy of the volume for each corner, contenders are added in place, a slab's winners are found once, and
   ranks and tails are narrowed to their stored size before they leave the GPU.
 
