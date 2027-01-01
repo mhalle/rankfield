@@ -116,31 +116,18 @@ class Pass:
         """``voxel * K + class``, each once: the classes to add, and where."""
         N, n, Y, X = (int(v) for v in p.idx.shape)
         dev = p.idx.device
-        win = p.idx[0]
-        # an axis one sample long has one cell, flat: both its corners are that sample
-        upper = [torch.arange(1, s + 1, device=dev).clamp(max=s - 1)[:max(s - 1, 1)] for s in (n, Y, X)]
-        lower = [torch.arange(0, max(s - 1, 1), device=dev) for s in (n, Y, X)]
-
-        def corner(a, c):
-            for axis, hi in enumerate(c):
-                a = a.index_select(axis, (upper if hi else lower)[axis])
-            return a
-        first = corner(win, _CORNERS[0])
-        mixed = torch.zeros_like(first, dtype=torch.bool)
-        for c in _CORNERS[1:]:
-            mixed |= corner(win, c) != first
+        win = p.idx[0].to(torch.int32)
+        mixed = _over_cells(win, torch.minimum) != _over_cells(win, torch.maximum)
         if p.changed is not None:
             # a cell the last pass left alone asks for what it asked then, and was refused for want of a plane
-            touched = torch.zeros_like(mixed)
-            for c in _CORNERS:
-                touched |= corner(p.changed, c)
-            mixed &= touched
-            del touched
-        cells = mixed.nonzero()                                                     # (cells, 3), the lower corner
-        del mixed, first
-        at = torch.stack([(torch.stack([(upper if hi else lower)[a][cells[:, a]] for a, hi in enumerate(c)])
-                           * torch.tensor([[Y * X], [X], [1]], device=dev)).sum(0) for c in _CORNERS], 1)
-        del cells
+            mixed &= _over_cells(p.changed, torch.logical_or)
+        z, y, x = mixed.nonzero(as_tuple=True)                                      # the lower corner
+        del mixed
+        # an axis one sample long has one cell, flat: both its corners are that sample
+        step = [s if size > 1 else 0 for s, size in ((Y * X, n), (X, Y), (1, X))]
+        corners = torch.tensor([sum(s * hi for s, hi in zip(step, c)) for c in _CORNERS], device=dev)
+        at = (z * (Y * X) + y * X + x)[:, None] + corners
+        del z, y, x
         found = [torch.zeros(0, dtype=torch.int64, device=dev)]
         flat = (p.idx.reshape(N, -1), p.gaps.reshape(N, -1), p.kept.reshape(N, -1))
         kernel = _kernel(dev, N)
@@ -192,6 +179,16 @@ class Pass:
         return torch.unique(at[add[0], add[2]] * self.K + name[:, 1:][add[0], add[1]] - 1)
 
 
+def _over_cells(a: torch.Tensor, op) -> torch.Tensor:
+    """``op`` over the 8 corners of every cell of ``a`` (n, Y, X), an axis at a time. An axis one sample
+    long keeps its one, flat, cell."""
+    for axis in range(3):
+        m = int(a.shape[axis]) - 1
+        if m:
+            a = op(a.narrow(axis, 0, m), a.narrow(axis, 1, m))
+    return a
+
+
 def _kernel(device, N: int):
     """The kernel that finds a cell's contenders on this device, if there is one for ``N`` planes."""
     kind = torch.device(device).type
@@ -214,13 +211,13 @@ def _weights(device) -> torch.Tensor:
 
 def _add(p: Planes, want: torch.Tensor, K: int) -> Planes:
     """Keep the classes of ``want`` (``voxel * K + class``, ascending) as well, nearest first
-    while planes are free. Nothing kept is dropped, and the winner stays first."""
+    while planes are free. Nothing kept is dropped, and the winner stays first. ``p`` is written in place."""
     N, n, Y, X = (int(v) for v in p.idx.shape)
     changed = torch.zeros((n, Y, X), dtype=torch.bool, device=want.device)
     if not want.numel():
         return Planes(p.idx, p.gaps, p.kept, p.masses, p.logits, changed)
     voxel, cls = want // K, want % K
-    top = p.idx[0].reshape(-1)[voxel]
+    top = p.idx[0][voxel // (Y * X), voxel // X % Y, voxel % X]
     gap = torch.empty(len(want), dtype=torch.float32, device=want.device)
     start = 0
     for t in p.logits:                                          # (K, m, Y, X), m planes of the n
@@ -235,7 +232,8 @@ def _add(p: Planes, want: torch.Tensor, K: int) -> Planes:
     voxel, cls, gap = voxel[order], cls[order], gap[order]
     which, here, many = torch.unique_consecutive(voxel, return_inverse=True, return_counts=True)
     nth = torch.arange(len(voxel), device=want.device) - (torch.cumsum(many, 0) - many)[here]
-    idx, gaps, kept = (a.reshape(N, -1)[:, which] for a in (p.idx, p.gaps, p.kept))
+    spot = (slice(None), which // (Y * X), which // X % Y, which % X)
+    idx, gaps, kept = (a[spot] for a in (p.idx, p.gaps, p.kept))        # copies: few voxels change
     plane = kept.sum(0)[here] + nth                             # the kept come first, so this one is free
     fits = plane < N
     at = (plane[fits], here[fits])
@@ -245,9 +243,6 @@ def _add(p: Planes, want: torch.Tensor, K: int) -> Planes:
     key = torch.where(kept, gaps, torch.full_like(gaps, float("inf")))
     perm = torch.sort(idx, dim=0, stable=True).indices
     perm = torch.gather(perm, 0, torch.sort(torch.gather(key, 0, perm), dim=0, stable=True).indices)
-    out = []
     for whole, part in ((p.idx, idx), (p.gaps, gaps), (p.kept, kept)):
-        whole = whole.reshape(N, -1).clone()
-        whole[:, which] = torch.gather(part, 0, perm)
-        out.append(whole.reshape(N, n, Y, X))
-    return Planes(*out, p.masses, p.logits, changed)
+        whole[spot] = torch.gather(part, 0, perm)
+    return Planes(p.idx, p.gaps, p.kept, p.masses, p.logits, changed)

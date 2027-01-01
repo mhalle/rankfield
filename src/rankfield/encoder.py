@@ -512,13 +512,14 @@ class Encoder(_Stream):
         def winners():
             """The slab's winner map with its halo planes, and whether the first is halo."""
             parts = [] if self._prev_win is None else [self._prev_win[None]]
-            parts.append(block.float().argmax(0))
+            parts.append(first)
             if after is not None:
-                parts.append(after.float().argmax(0)[None])
+                parts.append(after.float().max(0).indices[None])    # as the slab's own: ties too
             return torch.cat(parts, 0), int(self._prev_win is not None)
 
         lg = block.float()
         top0, win = lg.max(0, keepdim=True)     # the winner's index comes free with its value
+        first = win[0]
         gaps = top0 - lg                                        # (K, zs, Y, X) >= 0
         del lg, top0            # (K, slab) planes are the peak: each goes as soon as it is read
         z_full = _ordered_sum(torch.exp(-gaps)) if tail is not None else None
@@ -560,7 +561,8 @@ class Encoder(_Stream):
             idx, g_sel, kept = _keep_runner_up(idx, g_sel, kept, near)
             del near
         if after is not None:
-            self._prev_win = block[:, -1].float().argmax(0)
+            self._prev_win = first[-1].clone()              # a copy: a view would hold the slab's
+        del first
         masses = ([z_full] if tail is not None else []) + [z_temps[t] for t in tails]
         self._z += zs
         planes = Planes(idx, g_sel, kept, masses, [block] if self._passes else [])

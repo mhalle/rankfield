@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Encoding is faster**, by about a sixth for a 118-class CT on an M-series Mac, and writes the same bytes. The cells
+  that may hold a contender are found without a copy of the volume for each corner, contenders are added in
+  place, and a slab's winners are found once.
+
 ## 0.4.1 - 2026-12-31
 
 - **labelfield is pinned at v0.1.5 again.** 0.4.0 was released with the development branch's setting and

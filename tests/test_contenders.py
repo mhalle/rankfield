@@ -153,6 +153,35 @@ def test_a_stream_stores_what_the_whole_volume_stores(dev):
                 assert got.meta == whole.meta
 
 
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("depth", [3, 6])
+def test_tied_winners_are_the_same_wherever_the_slabs_are_cut(dev, depth):
+    """A slab takes its own winners from one call and its neighbors' from others: they must agree on ties."""
+    lg = steep(K=12, shape=(9, 10, 11), noise=3).div(8).round()
+    top = lg.max(0, keepdim=True).values
+    assert ((lg == top).sum(0) > 1).float().mean() > 0.1
+    want = rf.encode(lg, depth=depth, slab=9)
+    for slab in (1, 2, 4, 9):
+        same(rf.encode(lg.to(dev), depth=depth, slab=slab), want)
+
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("shape", [(4, 5, 6), (1, 5, 6), (4, 1, 6), (4, 5, 1), (1, 1, 6), (1, 1, 1)])
+def test_a_cell_is_read_at_all_its_corners(dev, shape):
+    a = torch.from_numpy(np.random.default_rng(0).integers(0, 50, shape).astype(np.int32))
+    ends = [[(i, min(i + 1, n - 1)) for i in range(max(n - 1, 1))] for n in shape]
+    for op, all_of in ((torch.minimum, min), (torch.maximum, max)):
+        want = [[[all_of(int(a[i, j, k]) for i in z for j in y for k in x) for x in ends[2]] for y in ends[1]] for z in ends[0]]
+        assert contend._over_cells(a.to(dev), op).tolist() == want
+
+
+def test_encoding_leaves_the_callers_logits_alone():
+    lg = steep()
+    before = lg.clone()
+    rf.encode(lg, slab=2)
+    assert torch.equal(lg, before)
+
+
 def test_a_plane_is_released_once_its_slab_is_encoded():
     lg = steep(shape=(10, 6, 7), seed=4)
     whole = rf.encode(lg)
