@@ -67,7 +67,7 @@ class TestEncodingIsTheSameEverywhere:
     def test_the_cut_takes_the_lowest_indices_among_equal_keys(self):
         lg = torch.zeros(6, 1, 1, 1)
         lg[0] = 1.0                                     # one winner, five tied runners-up
-        code = rf.encode(lg, depth=3, keep="clip")
+        code = rf.encode(lg, depth=3)
         assert list(code.ranks[:, 0, 0, 0]) == [1, 2, 3]
 
     def test_a_dropped_tail_is_recorded_as_unknown_not_zero(self):
@@ -192,23 +192,6 @@ class TestSecondReview:
         dropped = set(range(7)) - stored
         assert len(dropped) == 1
         assert gaps[dropped.pop()] == gaps.max()
-
-    def test_the_clip_rule_measures_the_mass_it_dropped(self):
-        """``keep="clip"`` passed `gaps` itself as the selection key, and the cut fills the
-        unchosen with inf in place - so the tail was taken over the kept classes alone and
-        came out zero."""
-        lg = torch.tensor([[0.0], [-1.0], [-2.0]], dtype=torch.float32)[:, None, None, :]
-        code = rf.encode(lg, depth=1, keep="clip", curve="uniform", gap_range=8.0)
-        truth = 1.0 - float(torch.softmax(lg[:, 0, 0, 0].double(), 0)[0])
-        assert code.tail is not None
-        np.testing.assert_allclose(code.tail.ravel()[0] / 65535.0, truth, atol=2.0 / 65535)
-
-    def test_the_clip_and_shell_rules_agree_on_the_mass_they_dropped(self):
-        lg = logits(K=10, shape=(4, 6, 8))
-        a = rf.encode(lg, depth=4, keep="clip", curve="uniform", gap_range=8.0)
-        b = rf.encode(lg, depth=4, keep="shell")
-        assert float(a.tail.mean()) > 0.0
-        assert abs(float(a.tail.mean()) - float(b.tail.mean())) / 65535.0 < 0.05
 
     def test_an_exhaustive_field_really_did_keep_every_class(self):
         """`exhaustive` was `N >= K` - capacity, not retention. The clip still dropped

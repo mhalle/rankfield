@@ -2,15 +2,20 @@
 
 ## Unreleased
 
-- **A remedy for false pieces between samples**, off by default. A class a voxel does not store reads
-  at the clip there however far behind it is, so it could win between two other classes that are far
-  apart. `keep="shell+runner-up+contenders"` also keeps a class wherever it comes near winning in a
-  cell, and `restore(absent=...)` says whether a class some corner lacks may win: `"bar"` no,
-  `"floor"` as before, `"auto"` (the default) `"bar"` for fields written with the new rule only. On
-  12 CTs, 480 false pieces became 14, all single voxels, for 1 % more bytes; docs/format.md,
-  "Contenders". What `encode` writes by default, and how existing fields restore, do not change. Metal
-  and CUDA have kernels for both halves. On an A10 a restore takes as long as before, and encoding
-  those CTs takes 189 ms on average instead of 108.
+- **Format 0.5: no more false pieces between samples.** A class a voxel does not store reads at the
+  clip there however far behind it is, so it could win between two other classes that are far apart.
+  The encoder now also keeps a class wherever it comes near winning in a cell, and the restore lets a
+  class win in a cell only if every corner stores it or it wins at one. On 12 CTs (TotalSegmentator)
+  480 false pieces became 14, all single voxels, and on 2 brain MRs (FastSurfer) 470 became 11, for 1 %
+  more bytes; docs/format.md, "Contenders". Encoding takes longer, 189 ms instead of 108 on
+  average for those CTs on an A10; restoring does not. Metal and CUDA have kernels for both halves.
+- **Fields of format 0.2 to 0.4 are read exactly as before**, false pieces included: they cannot be
+  taken out without the logits. Earlier releases refuse a format 0.5 field.
+- **Removed: `keep=`**, from `encode` and `Encoder`. There is one rule. The block no longer has a `keep`
+  entry.
+- **Renamed: the modules `rankfield.encode` and `rankfield.restore`** are `rankfield.encoder` and
+  `rankfield.restorer`. The functions of the same names hid them. Everything in `rankfield`'s own
+  namespace is where it was.
 
 ## 0.3.13 - 2026-12-31
 

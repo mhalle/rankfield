@@ -60,14 +60,16 @@ field can still feed it, if it can hand over **finished Z slabs in order**:
 - For a softmax model, each slab also needs the **winner map (argmax) of the plane before and
   the plane after it**. The keep rule keeps every class that wins at a voxel or at any of its
   26 neighbors, so a slab's edge voxels look one plane past it. The argmax of those planes is
-  enough; their logits are not needed.
+  enough to choose what is kept there; the rule's last part, which looks between samples, reads the
+  logits of two planes more, and `rankfield.Encoder` keeps those itself.
 - For a region model, no neighbor plane is needed.
 
 A slab is finished when every tile that overlaps it has been added and divided by the weight
 sum (and, with several folds, when every fold has done so). `rankfield.Encoder` takes exactly
 that: `put` a plane `(K, Y, X)` or a slab `(K, n, Y, X)` at a time, in z order, then `close`.
 It encodes each slab as soon as the plane after it has arrived, keeping only that plane's
-winners for the halo, and the result is byte for byte `encode` on the whole volume, meta
+winners for the halo. To keep what could win between samples it also holds a copy of the logits of
+two planes, and writes each plane two later. The result is byte for byte `encode` on the whole volume, meta
 included (`encode` is now the whole volume put at once). `RegionEncoder` is the same for
 `encode_regions`.
 

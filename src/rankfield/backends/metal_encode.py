@@ -5,7 +5,7 @@ walk over the classes), both ``settle_ties`` and the stable sort - steps whose `
 ``sort`` over millions of rows of a few classes took 9 of the 13.5 s a K=5 field's encode
 took on an M2 (2026-09-23). The same work is a handful of comparisons per class in a thread.
 
-What it returns is what ``encode._select_and_order`` returns, bit for bit: the class indices
+What it returns is what ``encoder._select_and_order`` returns, bit for bit: the class indices
 in stored order, their true gaps (copied, never recomputed) and whether each is kept. It makes
 the same decisions from the same numbers:
 

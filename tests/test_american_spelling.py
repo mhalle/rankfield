@@ -170,7 +170,7 @@ class TestTheScanSeesTheRepo(unittest.TestCase):
     def test_the_scan_covers_the_package_the_docs_and_the_tests(self):
         names = set(tracked_text_files())
         self.assertGreater(len(names), 25)
-        for must in ("src/rankfield/encode.py", "src/rankfield/backends/metal.py", "README.md",
+        for must in ("src/rankfield/encoder.py", "src/rankfield/backends/metal.py", "README.md",
                      "docs/format.md", "docs/overview.md", "CHANGELOG.md", "pyproject.toml", "LICENSE",
                      "tests/test_encode.py", "tools/cuda_check.py"):
             self.assertIn(must, names)

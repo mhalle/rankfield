@@ -12,7 +12,7 @@ from __future__ import annotations
 import numpy as np
 
 from .code import Part, levels
-from .restore import mapping_of
+from .restorer import mapping_of
 from .tables import build_tables
 
 

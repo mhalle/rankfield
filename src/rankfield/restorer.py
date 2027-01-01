@@ -9,12 +9,11 @@ corners share a winner take it outright.
 
 *A class some corner does not store* reads at the floor there, which is above the truth
 wherever it trails by more than the clip, so it can win between two other classes that are far
-apart: small false pieces. ``absent="bar"`` lets a class win in a cell only where every corner
-of any weight stores it, or where it is the stored winner at one of them. A field written with
-the ``contenders`` rule stores what could win at every corner, so nothing true is lost by that
-but where its planes were full, and it is restored that way by default (``absent="auto"``). Other
-fields are restored as before (``absent="floor"``): barring rids them of the false pieces too, but
-hides some small true ones, so it has to be asked for.
+apart: small false pieces. So a class may win in a cell only where every corner of any weight
+stores it, or where it is the stored winner at one of them. A field of format 0.5 or later stores
+what could win at every corner (``rankfield.contend``), so nothing true is lost by that but where
+its planes were full. An older field is read without it, false pieces and all: barring would rid
+it of them too, but hide small true pieces that its writer did not store at every corner.
 
 *Ties.* Two candidates that tie after interpolation (the byte quantum can make one) are
 ordered by the weight of the corners where each is the stored winner, then by class index;
@@ -59,7 +58,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ._torch import torch
-from .code import CONTENDERS, Part, levels
+from .code import Part, keeps_contenders, levels
 from .frame import Frame
 from .geometry import Geometry
 from .grid import Grid
@@ -192,21 +191,10 @@ def roi_of(parts, extents, grid_out: Grid, *, halo: int = 1, world: Geometry | N
 
 # ----------------------------------------------------------------------------------------
 
-def _bars(part: Part, absent: str) -> bool:
-    """Whether a class some corner does not store is barred from winning there."""
-    return part.field.meta.get("keep") == CONTENDERS if absent == "auto" else absent == "bar"
-
-
 def restore(parts, *, grid="input", interp: str = "linear", roi=None, device=None,
-            slab_voxels: int = 1 << 20, progress=None, absent: str = "auto") -> Restored:
+            slab_voxels: int = 1 << 20, progress=None) -> Restored:
     """Labels on ``grid`` from ``parts`` (in paint order). ``roi`` is an output-index box
-    ``((z0, z1), (y0, y1), (x0, x1))``, half-open; only that box is computed and returned.
-    ``absent`` says what a class that some corner does not store may do in a linear restore:
-    ``"floor"``, win as if it trailed by the clip there; ``"bar"``, win only if it wins at a
-    corner; ``"auto"``, ``"bar"`` for a part written with the ``contenders`` rule and ``"floor"``
-    for any other."""
-    if absent not in ("auto", "floor", "bar"):
-        raise ValueError(f"absent must be 'auto', 'floor' or 'bar'; got {absent!r}")
+    ``((z0, z1), (y0, y1), (x0, x1))``, half-open; only that box is computed and returned."""
     if interp not in ("linear", "nearest"):
         raise ValueError(f"interp must be 'linear' or 'nearest'; got {interp!r}")
     parts = list(parts)
@@ -256,10 +244,10 @@ def restore(parts, *, grid="input", interp: str = "linear", roi=None, device=Non
         target = out if out is not None else out_t
         if isinstance(maps[n_part], Affine):
             _affine_part(p, maps[n_part], box, interp, target, paint=len(parts) > 1, dev=dev,
-                         slab_voxels=slab_voxels, bar=_bars(p, absent))
+                         slab_voxels=slab_voxels, bar=keeps_contenders(p.field.meta))
         else:
             _restore_part(p, grid_out, box, interp, target, paint=len(parts) > 1, dev=dev,
-                          slab_voxels=slab_voxels, gpu=gpu, mapping=maps[n_part], bar=_bars(p, absent))
+                          slab_voxels=slab_voxels, gpu=gpu, mapping=maps[n_part], bar=keeps_contenders(p.field.meta))
     if gpu:
         out = out_t.cpu().numpy()
     if world is not None:

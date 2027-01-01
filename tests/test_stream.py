@@ -26,7 +26,7 @@ FIELDS = {
     "blobby fp16": lambda K: logits(K=K, shape=(9, 7, 8), seed=K + 1, noise=0.4).half(),
     "ties": lambda K: ties(K, seed=K),
 }
-SETTINGS = [dict(), dict(depth=3), dict(depth=1), dict(keep="clip"), dict(keep="shell"),
+SETTINGS = [dict(), dict(depth=3), dict(depth=1), dict(clip=3.0), dict(curve="uniform"),
             dict(tail_temperatures=(1.0, 4.0)), dict(tail_temperatures=(2.0,)), dict(with_tail=False)]
 
 
@@ -172,7 +172,7 @@ class TestRefusals:
             rf.Encoder().close()
 
     @pytest.mark.parametrize("bad", [dict(slab=0), dict(memory_budget=0), dict(planes=-1),
-                                     dict(keep="nearest"), dict(tail_temperatures=(0.0,))])
+                                     dict(tail_temperatures=(0.0,))])
     def test_a_bad_setting_is_refused_before_any_plane(self, bad):
         with pytest.raises(ValueError):
             rf.Encoder(**bad)

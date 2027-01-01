@@ -3,7 +3,7 @@
 One thread per output voxel over the RANK and SUPPORT planes. The candidates are the
 classes stored at the eight corners; each candidate's deficit (0 where it won, minus its
 level where it trailed, minus the clip where absent) is blended with the same eight
-weights, in the same order, as the torch path in ``rankfield.restore``, with fp contraction
+weights, in the same order, as the torch path in ``rankfield.restorer``, with fp contraction
 off, so the two agree bit for bit. Levels come from a 256-entry table, never a formula. With
 ``bar``, a class that a corner of any weight does not store is out unless it wins at another.
 """
@@ -177,7 +177,7 @@ def run_ranked(ranks: torch.Tensor, support: torch.Tensor, out: torch.Tensor, ta
                group_size: int = 256, bar: bool = False) -> None:
     """``ranks`` (N, Zt, Yt, Xt) uint8/uint16 and ``support`` (N-1, ...) uint8 on 'mps' ->
     labels into ``out`` (uint8/uint16, same device) through the host tables, the label LUT
-    and the 256-entry ``levels`` table. ``bar`` is ``restore(absent="bar")``."""
+    and the 256-entry ``levels`` table. ``bar``: see ``rankfield.restorer``, "A class some corner does not store"."""
     if ranks.device.type != "mps" or out.device.type != "mps" or support.device.type != "mps":
         raise ValueError("rankfield.backends.metal: ranks, support and out must be on the 'mps' device")
     rt = {torch.uint8: "uchar", torch.uint16: "ushort"}.get(ranks.dtype)

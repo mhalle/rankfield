@@ -218,7 +218,7 @@ if triton is not None:
 def run_ranked(ranks: torch.Tensor, support: torch.Tensor, out: torch.Tensor, tables, lut, *,
                levels, clip: float, paint: bool, background: int = 0, block: int = 256,
                bar: bool = False) -> None:
-    """``metal.run_ranked``'s counterpart; ``bar`` is ``restore(absent="bar")``."""
+    """``metal.run_ranked``'s counterpart."""
     if not available():
         raise RuntimeError(f"rankfield.backends.triton_gpu: {why_unavailable()}")
     if ranks.device.type != "cuda" or out.device.type != "cuda":

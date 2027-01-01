@@ -10,7 +10,7 @@ decoders ``margin``/``deficit``/``decode_groups``/``probabilities``, the restore
 from .code import (CLIP, DEFAULT_DEPTH, FORMAT_VERSION, GAP_UNIT, SUPPORT_MAX, TAIL_MAX,
                    ZERO_LEVEL, Part, RankField, byte_of_gap, levels)
 from .decode import decode_groups, deficit, margin, probabilities, tail_at, to_device
-from .encode import (DEFAULT_MEMORY_BUDGET, Encoder, RegionEncoder, choose_region_slab, choose_slab, encode,
+from .encoder import (DEFAULT_MEMORY_BUDGET, Encoder, RegionEncoder, choose_region_slab, choose_slab, encode,
                      encode_regions, region_slab_bytes, settle_ties, slab_bytes)
 from .frame import Frame
 from .geometry import Geometry
@@ -18,7 +18,7 @@ from .grid import Grid
 from .mapping import Affine, Mapping
 from .reference import reference_restore
 from . import store  # noqa: F401 - zarr at call time only
-from .restore import Restored, array_grid, mapping_of, resolve_grid, restore, roi_of
+from .restorer import Restored, array_grid, mapping_of, resolve_grid, restore, roi_of
 
 __all__ = ["CLIP", "DEFAULT_DEPTH", "DEFAULT_MEMORY_BUDGET", "FORMAT_VERSION", "GAP_UNIT", "SUPPORT_MAX", "TAIL_MAX",
            "ZERO_LEVEL", "Affine", "Encoder", "Frame", "Geometry", "Grid", "Mapping", "Part", "RankField", "RegionEncoder", "Restored",

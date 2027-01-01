@@ -13,12 +13,14 @@ byte constant for a byte-shuffling compressor.
 
 The byte -> gap map is a CURVE with a RANGE (format 0.3: ``log`` over 64 logits with a
 0.5-logit origin, fine near zero where boundaries live, coarse far out where nothing is
-decided) and the kept set is decided by a KEEP RULE (the shell: every class that wins at
-the voxel or at one of its 26 neighbors, with its true gap; then the closest non-winners
-within ``clip``, and next to a boundary the runner-up even past it (``shell+runner-up``); all while the planes last - what the depth cannot hold is dropped, and
-what is dropped reads at ``-clip``, so the keep rule bounds the error rather than
-eliminating it: docs/format.md, "What the keep rule does not promise"). Format 0.2 stores are the special case ``uniform`` over
-``clip`` with ``clip`` keeping; every decoder reads both through :func:`levels`.
+decided) and the kept set is decided by one KEEP RULE: every class that wins at the voxel or at
+one of its 26 neighbors, with its true gap; then the closest non-winners within ``clip``; next to
+a boundary the runner-up even past it; and a class that could win between samples, at every sample
+around. All while the planes last - what the depth cannot hold is dropped, and what is dropped
+reads at ``-clip``, so the rule bounds the error rather than eliminating it: docs/format.md, "What
+the keep rule does not promise". Before format 0.5 the rule kept less, and a restore must know
+(:func:`keeps_contenders`). Format 0.2 is the special case ``uniform`` over ``clip``; every decoder
+reads them all through :func:`levels`.
 
 Two fields fall out of the same bytes and are not interchangeable: the DEFICIT
 ``l_c - max_j l_j`` (zero where c wins) is the logits up to a per-voxel constant, so it is
@@ -33,21 +35,24 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-FORMAT_VERSION = "0.4"
+FORMAT_VERSION = "0.5"
+KNOWN_VERSIONS = ("0.2", "0.3", "0.4", "0.5")
 GAP_UNIT = "logit"       # what gaps, levels, the clip and the range are measured in for a softmax head
 CLIP = 8.0               # non-winners farther behind than this are not kept
 DEFAULT_DEPTH = 6        # planes; the shell never needed more than 6 on real anatomy
-#: What a writer may be asked for. A restore asks one thing of it: whether the classes that could
-#: win between samples were kept at all of them (``CONTENDERS``).
-CONTENDERS = "shell+runner-up+contenders"
-KEEP_RULES = (CONTENDERS, "shell+runner-up", "shell", "clip")
-DEFAULT_KEEP = "shell+runner-up"
 GAP_RANGE = 64.0         # the gap byte 1 stands for
 GAP_ORIGIN = 0.5         # the log curve's knee: below it the quantum is a few thousandths of a logit
 SUPPORT_MAX = 255        # 255 = tied with the winner
 ZERO_LEVEL = 128         # regions only: the level the decision boundary lands on exactly
 TAIL_MAX = 65535         # uint16 tail: quantum 1/65535 of the mass
 FLOOR = "clip"           # an absent class is scored at -clip by the restore
+
+
+def keeps_contenders(meta: dict) -> bool:
+    """Whether the field was written by a rule that keeps a class that could win between samples at
+    all of them, as every writer does since format 0.5. Only then may a restore bar a class that
+    some corner does not store: in an older field that hides small true pieces."""
+    return str(meta.get("version")) not in ("0.2", "0.3", "0.4")
 
 
 @dataclass

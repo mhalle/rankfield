@@ -10,9 +10,9 @@ import numpy as np
 import torch
 
 import rankfield as rf
-from rankfield.restore import mapping_of
+from rankfield.restorer import mapping_of
 from rankfield.tables import build_tables
-from conftest import logits
+from conftest import logits, older
 
 
 def _part(code, spacing=(2.0, 2.0, 2.0)):
@@ -76,8 +76,8 @@ class TestTheDocumentedLimits:
     the encoding DOES, not what it should do; a fix here is a documentation change too.
     """
 
-    def test_a_dropped_class_at_the_floor_can_still_win_an_interpolation(self):
-        """format.md, "A dropped class still reads at the floor". Needs enough other classes
+    def test_a_dropped_class_at_the_floor_wins_an_interpolation_in_an_older_field_only(self):
+        """format.md, "Contenders": every field before format 0.5 reads this way. Needs enough other classes
         to fill the depth - with a plane per class the field keeps everything and is right."""
         K = 8
         cols = np.full((2, K), -500.0)
@@ -85,12 +85,14 @@ class TestTheDocumentedLimits:
         cols[0, 1], cols[1, 1] = -40.0, 0.0        # B wins voxel 1
         cols[0, 2], cols[1, 2] = -1.0, -100.0      # C: close at voxel 0, far at voxel 1
         lg = torch.tensor(cols.T, dtype=torch.float32)[:, None, None, :]
-        part = _part(rf.encode(lg, depth=6), spacing=(1.0, 1.0, 1.0))
+        part = _part(older(lg, depth=6), spacing=(1.0, 1.0, 1.0))
         grid = rf.Grid(shape=(1, 1, 1), spacing=(1.0, 1.0, 1.0), origin=(0.0, 0.0, 0.4))
         true_argmax = int((0.6 * cols[0] + 0.4 * cols[1]).argmax())
         assert true_argmax == 0
         assert int(rf.restore([part], grid=grid).labels.ravel()[0]) == 2, "C, at the -clip floor"
         assert float(rf.deficit(part.field, 2)[0, 0, 1]) == -part.field.clip
+        now = _part(rf.encode(lg, depth=6), spacing=(1.0, 1.0, 1.0))
+        assert int(rf.restore([now], grid=grid).labels.ravel()[0]) == true_argmax
 
     def test_the_nearest_kept_class_is_not_always_the_true_runner_up(self):
         """format.md, "`ranks[1]` is not always the true runner-up"."""

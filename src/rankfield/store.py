@@ -22,10 +22,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .code import FORMAT_VERSION, Part, RankField
+from .code import FORMAT_VERSION, KNOWN_VERSIONS, Part, RankField
 from .geometry import Geometry
 
-KNOWN_VERSIONS = ("0.2", "0.3", "0.4")
 DUCKN_VERSION = "1.0"
 CHUNK = 64
 

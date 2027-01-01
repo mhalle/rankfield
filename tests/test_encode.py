@@ -5,12 +5,7 @@ import torch
 import torch.utils._python_dispatch
 
 import rankfield as rf
-from conftest import logits
-
-
-def uniform02(lg, depth=6, clip=8.0):
-    """Format 0.2's bytes: keep within the clip, uniform byte over the clip."""
-    return rf.encode(lg, depth=depth, clip=clip, keep="clip", curve="uniform", gap_range=clip)
+from conftest import logits, older_writer, uniform02
 
 
 class TestPlanes:
@@ -45,9 +40,9 @@ class TestPlanes:
 
     def test_the_block_states_its_format(self, lg):
         code = rf.encode(lg, depth=3)
-        for k in ("version", "gap_unit", "gap_curve", "gap_range", "gap_origin", "keep", "tail_max"):
+        for k in ("version", "gap_unit", "gap_curve", "gap_range", "gap_origin", "tail_max"):
             assert k in code.meta
-        assert code.meta["version"] == rf.FORMAT_VERSION and code.meta["keep"] == "shell+runner-up"
+        assert code.meta["version"] == rf.FORMAT_VERSION and "keep" not in code.meta
         assert code.tail.dtype == np.uint16
         full = rf.encode(logits(K=4), depth=4)
         assert full.tail is None and full.meta["tail_max"] is None
@@ -120,8 +115,8 @@ class TestSlab:
 
     @pytest.mark.parametrize("K,depth,temps,keep", [
         (5, 6, (1.0,), "shell"), (2, 6, (1.0,), "shell"), (12, 4, (1.0, 2.0, 4.0), "shell"),
-        (40, 6, (1.0,), "shell"), (12, 12, (1.0,), "shell"), (12, 6, (1.0,), "clip"),
-        *((K, d, t, "shell+runner-up") for K, d, t in ((5, 6, (1.0,)), (2, 6, (1.0,)), (12, 4, (1.0, 2.0, 4.0)),
+        (40, 6, (1.0,), "shell"), (12, 12, (1.0,), "shell"),
+        *((K, d, t, "runner-up") for K, d, t in ((5, 6, (1.0,)), (2, 6, (1.0,)), (12, 4, (1.0, 2.0, 4.0)),
                                                        (12, 2, (1.0,)), (40, 6, (1.0,)), (12, 12, (1.0,))))])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
     def test_the_counted_peak_stays_within_the_bound(self, K, depth, temps, keep, dtype):
@@ -133,8 +128,9 @@ class TestSlab:
         for Y in (2, 24):
             lg = logits(K=K, shape=(6, Y, Y), seed=K, noise=0.3).to(dtype)
             for slab in (1, 3):
-                with LiveBytes(lg) as m:
-                    rf.encode(lg, depth=depth, slab=slab, keep=keep, tail_temperatures=temps)
+                # finding the contenders is outside the bound: test_contenders counts it
+                with older_writer(keep), LiveBytes(lg) as m:
+                    rf.encode(lg, depth=depth, slab=slab, tail_temperatures=temps)
                 bound = rf.slab_bytes(slab, Y, Y, K, N, 0 if N >= K else len(temps))
                 assert 0 < m.peak <= bound, (Y, slab, m.peak, bound)
 

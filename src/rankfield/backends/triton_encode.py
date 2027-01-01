@@ -1,7 +1,7 @@
 """CUDA: the encoder's selection and order as one Triton kernel, a block of voxels per program.
 
 The CUDA counterpart of ``metal_encode``, and held to the same contract: what it returns is what
-``encode._select_and_order`` returns, bit for bit - the class indices in stored order, their
+``encoder._select_and_order`` returns, bit for bit - the class indices in stored order, their
 true gaps (copied, never recomputed) and whether each is kept. On CUDA the torch path's ``topk``
 and ``sort`` over (K, slab) planes were most of an encode: 2.7 of the 2.8 s that
 ``RankfieldSink`` added to a 25-class nnU-Net pass on an A10 (2026-12-21).

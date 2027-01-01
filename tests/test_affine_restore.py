@@ -12,7 +12,7 @@ import torch
 
 import rankfield as rf
 from rankfield.mapping import Affine
-from rankfield.restore import _affine_part, _restore_part
+from rankfield.restorer import _affine_part, _restore_part
 from conftest import devices, logits
 
 

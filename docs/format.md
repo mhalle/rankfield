@@ -1,4 +1,4 @@
-# rankfield format 0.4
+# rankfield format 0.5
 
 The rules, in one place. Everything below is measured on real anatomy (TotalSegmentator
 `total_fast` on an IDC torso CT, 118 classes, 3 mm model grid, restored to 1.5 mm) unless it
@@ -24,15 +24,14 @@ first one.
 
 Per part, the block that gives the bytes meaning:
 
-| key | 0.4 value | meaning |
+| key | 0.5 value | meaning |
 |---|---|---|
-| `version` | `"0.4"` | readers refuse what they do not know |
+| `version` | `"0.5"` | readers refuse what they do not know. It also says how the field was written: see "Before format 0.5" |
 | `mode` | `ranked` or `regions` | softmax head, or independent sigmoid heads (one signed byte per region, 128 on the boundary) |
 | `classes`, `depth` | K, N | |
 | `gap_unit` | `logit` | what gaps, levels, the clip and the range are measured in |
 | `gap_curve`, `gap_range`, `gap_origin` | `log`, 64, 0.5 | the byte -> gap map, see below |
 | `clip` | 8 | non-winners farther behind than this are not kept; the restore's floor |
-| `keep` | `shell+runner-up` | the keep rule, see below; a record of how the planes were chosen. No reader needs it to decode; a restore asks it one thing, see "Contenders" |
 | `support_max`, `rank_sentinel`, `tail_max` | 255, 0, 65535 | constants of the format |
 | `tail_temperatures` | `[1.0]` | the temperatures a tail plane was written at (0.4) |
 | `max_tail_at_temperature` | | the largest dropped fraction at each of those, same order (0.4) |
@@ -50,8 +49,8 @@ a temperature that was never written rather than substituting another - renormal
 wrong tail misstates every probability. The temperatures are a write-time decision: adding one
 later means re-encoding from logits.
 
-Format 0.2 is the special case `keep = clip`, `gap_curve = uniform`, `gap_range = clip`.
-Readers derive the level table from the block and read both.
+Format 0.2 is the special case `gap_curve = uniform`, `gap_range = clip`. Readers derive the
+level table from the block and read both.
 
 ## The level table
 
@@ -70,7 +69,7 @@ differing voxels and 6-11 % off the bytes at range 16, and left the structure-le
 exactly where uniform had it); it is what makes a range of 64 affordable, and the range
 is what the keep rule below needs.
 
-## The keep rule: shell, the runner-up, and contenders
+## The keep rule
 
 Kept at a voxel, in this order, until the planes are full:
 
@@ -78,12 +77,12 @@ Kept at a voxel, in this order, until the planes are full:
    however far behind it is here (byte 1 at least);
 2. then the non-winners within `clip`, closest first;
 3. then, where another class wins at one of the 26 neighbors, the true runner-up even if it is
-   past `clip`.
+   past `clip`;
+4. then, where the corners of a cell have different winners, every class that could win in the
+   cell, at every corner of it: see "Contenders" below.
 
-Rule 3 is what `shell+runner-up` adds to `shell`. It never evicts anything: it takes a plane the
-first two left free. `keep="shell"` writes the first two alone, as every release to 0.3.12 did.
-The version did not change with it, because no byte changed meaning: an older reader decodes the
-extra entry as it does any class kept at its true gap.
+The first two are the shell rule. Rules 3 and 4 never evict anything: they take planes the first
+two left free. There is one rule, and a writer has no choice of it.
 
 Kept entries are ordered by gap; dropped entries are the sentinel and come last. `ranks[1]`
 is the nearest KEPT class, which is the true runner-up only where the runner-up survived the
@@ -115,35 +114,33 @@ at true gaps (ten runs of six models on five scans, 384 structures and groups):
 
 | encoding | worst structure's mean surface error | worst 99th percentile | worst volume error | bytes, ranks and support |
 |---|---|---|---|---|
-| `shell` | 0.024 mm | 0.31 mm | 1.37 % | 1 |
-| **`shell+runner-up`** | **0.0038 mm** | **0.014 mm** | **0.32 %** | **1.036** (1.003 to 1.105 by run) |
+| rules 1 and 2 | 0.024 mm | 0.31 mm | 1.37 % | 1 |
+| **and rule 3** | **0.0038 mm** | **0.014 mm** | **0.32 %** | **1.036** (1.003 to 1.105 by run) |
 
 Restored labels hardly move, as they should not: 644 of 354 million voxels differ between the
-two, of which `shell` had 218 as the logits do and `shell+runner-up` 390.
+two, of which 218 were as the logits have them without rule 3, and 390 with it.
 
 That is one anatomy at one spacing. A 27-voxel neighborhood can hold 27 distinct winners,
 and how close a real model comes to that is a property of the model, not of the format.
 
 ### Contenders
 
-`keep="shell+runner-up+contenders"` adds a fourth rule, off by default. An absent class reads
-`-clip`, which is above the truth wherever it trails by more. Where two other classes meet, each
-far behind on the other's side, a class kept at one corner of the cell and absent at another can
-win between them for no other reason, and a small false piece appears, often far from the
-structure it names.
+An absent class reads `-clip`, which is above the truth wherever it trails by more. Where two other
+classes meet, each far behind on the other's side, a class kept at one corner of the cell and
+absent at another can win between them for no other reason, and a small false piece appears, often
+far from the structure it names. Rule 4 is the remedy:
 
-4. In a cell whose corners have different winners, a class kept at some corner that comes within
-   1 logit of winning, as a reader would read it, is kept at every corner at its true gap, if a
-   plane is free: nearest first, evicting nothing. Twice over, since a class added at one voxel is
-   a candidate in the cells around it.
+In a cell whose corners have different winners, a class kept at some corner that comes within
+1 logit of winning, as a reader would read it, is kept at every corner at its true gap, if a
+plane is free: nearest first, evicting nothing. Twice over, since a class added at one voxel is
+a candidate in the cells around it.
 
 The cell is read at 5 places along each axis. The gaps are rounded to whole steps first and the
 weights are whole 64ths, so the sums are exact in any order and the ranks stay equal between
-devices. The rule needs two more planes ahead, so a stream writes two planes later.
+devices. It looks two planes ahead, so a stream writes a plane two later than without it.
 
-The restore does the other half. In a field written this way a class wins in a cell only where
-every corner of any weight stores it, or where it is the stored winner at one of them
-(`restore(absent="bar")`, which `"auto"` picks for these fields). Neither half is enough alone: the
+The restore does the other half. A class wins in a cell only where every corner of any weight
+stores it, or where it is the stored winner at one of them. Neither half is enough alone: the
 passes can push a false piece one cell on, and barring by itself hides small true pieces.
 
 Measured against the models' own logits, TotalSegmentator `total_fast` on 12 CTs, on each scan's
@@ -152,24 +149,39 @@ the full logits; a lost one is the reverse:
 
 | | bytes | false pieces | lost pieces | worst structure's mean surface error |
 |---|---|---|---|---|
-| `shell+runner-up` | 1 | 480 | 8 | 0.613 mm |
+| rules 1 to 3, as format 0.4 | 1 | 480 | 8 | 0.613 mm |
 | the same, clip 12 | 1.19 | 71 | 8 | 0.008 mm |
 | the same, clip 16 | 1.67 | 18 | 8 | 0.008 mm |
-| the same, `absent="bar"` | 1 | 13 | 56 | 0.046 mm |
-| contenders, `absent="floor"` | 1.01 | 30 | 8 | 0.039 mm |
-| **contenders, `absent="bar"`** | **1.01** | **14** | **8** | **0.008 mm** |
+| the same, and the restore bars | 1 | 13 | 56 | 0.046 mm |
+| all four rules, and the restore does not bar | 1.01 | 30 | 8 | 0.039 mm |
+| **all four, and the restore bars: format 0.5** | **1.01** | **14** | **8** | **0.008 mm** |
 
-The 14 left are single voxels and are there at every clip; the floor made none of them. That is one
-model; MR and other models have not been measured. The first and last rows are this code's, on an
-A10; the others are from a trial of the rule outside this repository, which gave the same counts for
-those two.
+The 14 left are single voxels and are there at every clip; the floor made none of them. The first and
+last rows are this code's, on an A10; the others are from a trial outside this repository, which
+gave the same counts for those two.
 
-An older reader decodes these fields and restores them at the floor, the fifth row. No byte changed
-meaning, so the version did not change.
+Other models, on MR, format 0.4 and then 0.5:
+
+| | grid | false pieces | lost pieces | bytes |
+|---|---|---|---|---|
+| FastSurfer, 2 brains, 79 classes | 0.7 of a model voxel | 470, 11 | 20, 18 | 1.009 |
+| | 1.5 model voxels | 71, 2 | 4, 1 | |
+| MRSegmentator, 2 body scans, 41 classes | the scan's | 1, 1 | 0, 0 | 1.0001 |
+
+Where the planes are full there is no room for rule 4, and the bar then hides a class that should
+have won. On anatomy that is rare; on a field made of noise it is not, and there format 0.5 is a
+little worse than 0.4: see "Measured" below.
+
+### Before format 0.5
+
+A field of format 0.4 or earlier was written without rule 4 (and by releases before 0.3.13 without
+rule 3; `keep` in its block names the rule). It is restored as it always was, without the bar, and
+has the false pieces of the first row. They cannot be taken out of it without the logits: barring
+alone is the third row from the bottom of that table, 56 pieces lost.
 
 ## What the keep rule does not promise
 
-The shell rule narrows the floor's bias. It does not bound it. Three things are easy to read
+The rule narrows the floor's bias. It does not bound it. Three things are easy to read
 into the rule above, and none of them hold.
 
 **`ranks[1]` is not always the true runner-up.** Shell classes take the planes first, so where
@@ -187,13 +199,11 @@ float32 merges gaps that differ by less than its step, and a tie there is broken
 index, which cost the winner its place when the offset was `1e6`, and again when it was the
 logits' own range and one outlying voxel raised it.
 
-**A dropped class still reads at the floor.** A class kept at one corner with its true gap and
-dropped at the next reads `-clip` there, so the interpolation sees it far above the truth and
-it can win between the corners. This is the 0.2 bias, narrowed to the corners where a class
-crosses the clip rather than removed. With logits `A = [0, -40]`, `B = [-40, 0]`, `C = [-1,
--100]` on two adjacent voxels and enough other classes to fill the depth, the true
-interpolated argmax 40 % along is A, and the restore returns C. This is what makes false pieces;
-"Contenders" above is the remedy.
+**A class dropped for want of a plane still reads at the floor.** With logits `A = [0, -40]`, `B =
+[-40, 0]`, `C = [-1, -100]` on two adjacent voxels, the true interpolated argmax 40 % along is A.
+Format 0.4 drops C at the second voxel and restores C. Rule 4 keeps it there, if there is a plane;
+if there is none, the restore bars C from the cell. That is right here, and wrong where C truly
+wins between the two.
 
 ### Measured
 
@@ -207,14 +217,16 @@ Labels differing from the interpolated original logits:
 
 | classes | noise | depth 6 | depth 8 | depth 10 | depth 12 | depth 16 |
 |---|---|---|---|---|---|---|
-| 12 | 1.5 | 0.937 % | 0.334 % | 0.159 % | 0.151 % | 0.151 % |
-| 30 | 1.5 | 5.234 % | 1.796 % | 0.595 % | 0.285 % | 0.253 % |
+| 12 | 1.5 | 0.978 % | 0.358 % | 0.163 % | 0.151 % | 0.151 % |
+| 30 | 1.5 | 5.560 % | 2.069 % | 0.782 % | 0.403 % | 0.289 % |
+| 12, format 0.4 | 1.5 | 0.937 % | 0.334 % | 0.159 % | 0.151 % | 0.151 % |
+| 30, format 0.4 | 1.5 | 5.234 % | 1.796 % | 0.595 % | 0.285 % | 0.253 % |
 
 The plateau is byte quantization, not the keep rule; depth cannot reach it. On smooth logits
 (no noise, 12 classes) depth 6 already differs at 0.045 %.
 
 `tests/test_against_logits.py` is this comparison, and its `label_error` helper reproduces
-every figure in the table above from `conftest.logits(K, shape=(10, 14, 16), noise=1.5)`.
+every format 0.5 figure in the table above from `conftest.logits(K, shape=(10, 14, 16), noise=1.5)`.
 
 `ranks[1]` disagrees with the true runner-up at depth 6 nowhere on smooth logits, at 1.5 % of
 voxels at 12 classes with noise and 9.3 % at 30. Where it disagrees the reported margin is off
@@ -224,7 +236,7 @@ the disagreement is 0.04 %.
 
 ### Two remedies, measured and rejected
 
-All of these run through `restore()`, on the two fields above.
+Measured with format 0.4's rule and restore, on the two fields above.
 
 | rule | 12 classes | 30 classes |
 |---|---|---|

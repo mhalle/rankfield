@@ -1,4 +1,4 @@
-"""The ``contenders`` rule: a class that could win between samples is kept at all of them.
+"""The contenders, the last part of the keep rule: a class that could win between samples is kept at all of them.
 
 A class kept at one corner of a cell and not at another reads ``-clip`` at the other, however
 far behind it truly is. Where two other classes meet, each far behind on the other's side, that
@@ -9,7 +9,7 @@ read it, it is kept with its true gap at the corners that lacked it, if a plane 
 A class added at one voxel is a candidate in the cells around it, so the rule runs
 :data:`PASSES` times. That is a fixed number, not "until nothing changes": each pass needs one
 more plane ahead, and a stream has to know how many. What two passes leave, the restore's own
-rule takes (``restore(absent=...)``).
+rule takes: see ``rankfield.restorer``.
 
 Only cells whose corners have different winners are looked at; elsewhere the common winner wins
 throughout. A cell is read at :data:`POINTS` places along each axis.

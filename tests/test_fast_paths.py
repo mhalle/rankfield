@@ -1,17 +1,15 @@
 """The encoder's fast paths store exactly what its general torch path stores (2026-09-23).
 
-Two paths skip the general one (``encode._select_and_order``): the exhaustive shortcut - when
+Two paths skip the general one (``encoder._select_and_order``): the exhaustive shortcut - when
 depth reaches K every class is kept, and one stable sort of the gaps gives the stored order -
 and the select kernels, Metal on MPS (``backends/metal_encode.py``) and Triton on CUDA
 (``backends/triton_encode.py``). Each is held here to the general path on the same device, byte
 for byte, over the fields where a difference would
 hide: ties at the winner, at the depth cut and inside the shell (small-integer logits), fp16
-input, every depth from 1 to K, both keep rules, extra tail temperatures, and slabs of one
+input, every depth from 1 to K, extra tail temperatures, and slabs of one
 plane. Each test first shows the path it names actually ran, so none of this passes vacuously.
 """
 from __future__ import annotations
-
-import sys
 
 import numpy as np
 import pytest
@@ -19,8 +17,7 @@ import torch
 
 import rankfield as rf
 from conftest import devices, logits
-
-enc = sys.modules["rankfield.encode"]       # the module: `rankfield.encode` is the function
+from rankfield import encoder as enc
 
 GPU = [d for d in devices() if d != "cpu"]
 
@@ -89,11 +86,9 @@ class _Count:
 @pytest.mark.parametrize("dev", devices())
 @pytest.mark.parametrize("field", FIELDS)
 @pytest.mark.parametrize("K", [1, 2, 3, 5, 8])
-@pytest.mark.parametrize("keep", ["shell+runner-up", "shell", "clip"])
-def test_the_exhaustive_shortcut_stores_what_the_general_path_stores(monkeypatch, dev, field,
-                                                                    K, keep):
+def test_the_exhaustive_shortcut_stores_what_the_general_path_stores(monkeypatch, dev, field, K):
     lg = FIELDS[field](K).to(dev)
-    kw = dict(depth=K + 1, keep=keep)                        # depth past K: exhaustive
+    kw = dict(depth=K + 1)                        # depth past K: exhaustive
     general = _general(monkeypatch, lg, **kw)
     spy = _Count(enc._select_and_order)
     with monkeypatch.context() as m:
@@ -103,7 +98,7 @@ def test_the_exhaustive_shortcut_stores_what_the_general_path_stores(monkeypatch
         fast = rf.encode(lg, **kw)
     assert spy.n == 0, "the general path ran: the shortcut was not taken"
     assert fast.meta["exhaustive"]
-    _same(fast, general, f"{dev} {field} K={K} {keep}")
+    _same(fast, general, f"{dev} {field} K={K}")
 
 
 # -- the select kernels: Metal on MPS, Triton on CUDA ---------------------------------------
@@ -185,13 +180,3 @@ def test_a_depth_past_the_kernels_registers_takes_the_torch_path(monkeypatch, de
     monkeypatch.setattr(kernel, "select", spy)
     code = rf.encode(lg, depth=kernel.NMAX + 1)
     assert spy.n == 0 and code.ranks.shape[0] == kernel.NMAX + 1
-
-
-@pytest.mark.parametrize("dev", KERNEL_DEVICES)
-def test_the_clip_rule_stays_on_torch(monkeypatch, dev):
-    """Format 0.2's rule has no shell and no pinned winner; the kernels are the shell rule's."""
-    kernel = _kernel(dev)
-    spy = _Count(kernel.select)
-    monkeypatch.setattr(kernel, "select", spy)
-    rf.encode(logits(K=8).to(dev), depth=4, keep="clip")
-    assert spy.n == 0

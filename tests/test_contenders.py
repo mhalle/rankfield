@@ -1,5 +1,5 @@
-"""``keep="shell+runner-up+contenders"`` and ``restore(absent=...)``: a class some corner of a cell
-does not store does not win there for being read at the floor.
+"""The contenders and the bar: a class some corner of a cell does not store does not win there for
+being read at the floor.
 
 The rule is checked against a brute-force statement of it, and its effect against the logits."""
 from __future__ import annotations
@@ -9,12 +9,10 @@ import pytest
 import torch
 
 import rankfield as rf
-from conftest import devices, logits
-from rankfield import contend
-from rankfield.code import CONTENDERS, byte_of_gap
+from conftest import devices, logits, older
+from rankfield import contend, restorer
+from rankfield.code import byte_of_gap, keeps_contenders
 from rankfield.tables import build_tables
-
-BEFORE = "shell+runner-up"
 
 # One cell of a TotalSegmentator `total_fast` run on an abdominal CT (case CRLM-CT-1109 of
 # Colorectal-Liver-Metastases, CC BY 4.0, doi:10.7937/QXK2-QG03): eight classes' logits behind
@@ -35,8 +33,17 @@ def placed(code):
     return rf.Part(code)
 
 
-def restored(lg, keep=CONTENDERS, step=1 / 8, absent="auto", dev="cpu", **kw):
-    return rf.restore([placed(rf.encode(lg.to(dev), keep=keep, **kw))], grid=step, absent=absent, device=dev).labels
+def read_as(parts, absent=None, **kw):
+    """``restore``, by the fields' own rule, or with a class that a corner lacks barred (``"bar"``) or
+    read at the floor (``"floor"``) whatever wrote them."""
+    with pytest.MonkeyPatch.context() as m:
+        if absent is not None:
+            m.setattr(restorer, "keeps_contenders", lambda meta: absent == "bar")
+        return rf.restore(parts, **kw).labels
+
+
+def restored(lg, write=rf.encode, step=1 / 8, absent=None, dev="cpu", **kw):
+    return read_as([placed(write(lg.to(dev), **kw))], absent, grid=step, device=dev)
 
 
 def true_labels(lg, step=1 / 8):
@@ -65,7 +72,7 @@ def same(a, b):
 
 def by_brute_force(lg, depth, clip=8.0):
     """The rule as its module states it, voxel by voxel and cell by cell, in float64."""
-    first = rf.encode(lg, depth=depth, clip=clip, keep=BEFORE)
+    first = older(lg, depth=depth, clip=clip)
     lg = lg.double().numpy()
     gap = lg.max(0) - lg
     shape = gap.shape[1:]
@@ -99,10 +106,9 @@ def by_brute_force(lg, depth, clip=8.0):
 def test_the_rule_stores_what_it_says(dev, shape, depth):
     lg = steep(shape=shape)
     first, want, gap = by_brute_force(lg, depth)
-    got = rf.encode(lg.to(dev), depth=depth, keep=CONTENDERS)
+    got = rf.encode(lg.to(dev), depth=depth)
     assert (want != first.ranks).any(), "the field must show the rule at work"
     np.testing.assert_array_equal(got.ranks, want)
-    assert got.meta["keep"] == CONTENDERS and got.meta["version"] == rf.FORMAT_VERSION
     at = got.ranks[1:] > 0
     stored = np.take_along_axis(gap, np.maximum(got.ranks.astype(int) - 1, 0), 0)[1:][at]
     byte = np.rint(byte_of_gap(stored, got.meta)).clip(1)
@@ -114,7 +120,7 @@ def test_the_rule_stores_what_it_says(dev, shape, depth):
 @pytest.mark.parametrize("depth", [2, 3, 6])
 def test_it_only_adds_and_the_winner_stays(depth):
     lg = steep(seed=2)
-    a, b = (rf.encode(lg, depth=depth, keep=k) for k in (BEFORE, CONTENDERS))
+    a, b = (write(lg, depth=depth) for write in (older, rf.encode))
     np.testing.assert_array_equal(a.ranks[0], b.ranks[0])
     for plane in a.ranks:
         assert ((b.ranks == plane).any(0) | (plane == 0)).all()
@@ -124,7 +130,7 @@ def test_it_only_adds_and_the_winner_stays(depth):
 
 def test_a_plane_per_class_has_nothing_to_add():
     lg = steep(K=5)
-    a, b = (rf.encode(lg, keep=k) for k in (BEFORE, CONTENDERS))
+    a, b = (write(lg) for write in (older, rf.encode))
     assert b.meta["exhaustive"]
     np.testing.assert_array_equal(a.ranks, b.ranks)
 
@@ -132,11 +138,11 @@ def test_a_plane_per_class_has_nothing_to_add():
 @pytest.mark.parametrize("dev", devices())
 def test_a_stream_stores_what_the_whole_volume_stores(dev):
     lg = steep(shape=(9, 6, 7), seed=3).to(dev)
-    whole = rf.encode(lg, keep=CONTENDERS, tail_temperatures=(1.0, 2.0))
+    whole = rf.encode(lg, tail_temperatures=(1.0, 2.0))
     for slab in (1, 2, 4, 64):
         for planes in (None, 9):
             for puts in ([1] * 9, [3, 1, 5]):
-                enc, z = rf.Encoder(keep=CONTENDERS, slab=slab, planes=planes, tail_temperatures=(1.0, 2.0)), 0
+                enc, z = rf.Encoder(slab=slab, planes=planes, tail_temperatures=(1.0, 2.0)), 0
                 for n in puts:
                     buffer = lg[:, z:z + n].clone()
                     enc.put(buffer)
@@ -147,11 +153,11 @@ def test_a_stream_stores_what_the_whole_volume_stores(dev):
                 assert got.meta == whole.meta
 
 
-def test_a_plane_is_released_on_the_same_schedule_as_under_the_other_rules():
+def test_a_plane_is_released_once_its_slab_is_encoded():
     lg = steep(shape=(10, 6, 7), seed=4)
-    whole = rf.encode(lg, keep=CONTENDERS)
+    whole = rf.encode(lg)
     planes = [lg[:, z].clone() for z in range(10)]
-    enc = rf.Encoder(keep=CONTENDERS, slab=2)
+    enc = rf.Encoder(slab=2)
     for z, p in enumerate(planes):
         enc.put(p)
         if z >= 3:
@@ -161,9 +167,9 @@ def test_a_plane_is_released_on_the_same_schedule_as_under_the_other_rules():
 
 def test_the_batch_of_cells_changes_nothing(monkeypatch):
     lg = steep(seed=5)
-    whole = rf.encode(lg, keep=CONTENDERS)
+    whole = rf.encode(lg)
     monkeypatch.setattr(contend, "_WORKING_BYTES", 1)
-    same(rf.encode(lg, keep=CONTENDERS), whole)
+    same(rf.encode(lg), whole)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
@@ -174,7 +180,7 @@ def test_the_counted_peak_is_the_encoders_and_the_passes_own(K, depth, dtype):
     lg = (logits(K=K, shape=(6, Y, Y), seed=K, noise=0.3) * 9).to(dtype)
     for slab in (1, 3):
         with LiveBytes(lg) as m:
-            rf.encode(lg, depth=depth, slab=slab, keep=CONTENDERS)
+            rf.encode(lg, depth=depth, slab=slab)
         waiting = contend.PASSES * K * Y * Y * lg.element_size()
         assert 0 < m.peak <= rf.slab_bytes(slab, Y, Y, K, depth) + waiting + contend._WORKING_BYTES
 
@@ -186,9 +192,9 @@ def test_a_real_speck_is_gone(dev):
     lg = torch.tensor(REAL)
     speck = 3 + 1
     assert not (true_labels(lg)[0] == speck).any()
-    assert (restored(lg, BEFORE, dev=dev) == speck).sum() > 100, "the fixture must show the speck"
-    assert not (restored(lg, BEFORE, absent="bar", dev=dev) == speck).any()
-    for absent in ("auto", "floor"):
+    assert (restored(lg, older, dev=dev) == speck).sum() > 100, "the fixture must show the speck"
+    assert not (restored(lg, older, absent="bar", dev=dev) == speck).any()
+    for absent in (None, "floor"):
         assert not (restored(lg, absent=absent, dev=dev) == speck).any()
 
 
@@ -202,10 +208,10 @@ def test_a_seam_needs_both_the_writer_and_the_bar():
     lg[2] = -100
     lg[2, 2, 2, 2] = -1
     true, lead = true_labels(lg, 1 / 4)
-    wrong = {(keep, absent): int(((restored(lg, keep, 1 / 4, absent) != true) & (lead > 0.1)).sum())
-             for keep in (BEFORE, CONTENDERS) for absent in ("floor", "auto")}
-    assert wrong[BEFORE, "auto"] == wrong[BEFORE, "floor"] > wrong[CONTENDERS, "floor"] > 0
-    assert wrong[CONTENDERS, "auto"] == 0
+    wrong = {(write, absent): int(((restored(lg, write, 1 / 4, absent) != true) & (lead > 0.1)).sum())
+             for write in (older, rf.encode) for absent in ("floor", None)}
+    assert wrong[older, None] == wrong[older, "floor"] > wrong[rf.encode, "floor"] > 0
+    assert wrong[rf.encode, None] == 0
 
 
 @pytest.mark.parametrize("seed", range(4))
@@ -213,7 +219,7 @@ def test_labels_are_nearer_the_logits(seed):
     lg = steep(K=14, shape=(7, 8, 9), seed=seed, noise=0.5)
     true, lead = true_labels(lg, 1 / 4)
     clear = lead > 0.3                                      # past what a byte of gap can blur
-    wrong = [((restored(lg, k, 1 / 4, depth=8) != true) & clear).sum() for k in (BEFORE, CONTENDERS)]
+    wrong = [((restored(lg, k, 1 / 4, depth=8) != true) & clear).sum() for k in (older, rf.encode)]
     assert wrong[1] < 0.5 * wrong[0], wrong
 
 
@@ -240,44 +246,44 @@ def barred_by_brute_force(code, step):
 
 
 @pytest.mark.parametrize("dev", devices())
-@pytest.mark.parametrize("keep", [BEFORE, CONTENDERS])
-def test_the_bar_is_what_it_says(dev, keep):
+@pytest.mark.parametrize("write", [older, rf.encode])
+def test_the_bar_is_what_it_says(dev, write):
     lg = steep(K=12, shape=(4, 5, 5), seed=6)
-    code = rf.encode(lg, depth=4, keep=keep)
+    code = write(lg, depth=4)
     want, lead = barred_by_brute_force(code, 1 / 2)
-    got = rf.restore([placed(code)], grid=1 / 2, absent="bar", device=dev).labels
+    got = read_as([placed(code)], "bar", grid=1 / 2, device=dev)
     assert (got == want)[lead > 1e-4].all()
-    assert (got != rf.restore([placed(code)], grid=1 / 2, absent="floor", device=dev).labels).any()
+    assert (got != read_as([placed(code)], "floor", grid=1 / 2, device=dev)).any()
 
 
-def test_a_field_is_restored_by_its_own_rule_unless_asked():
+def test_an_older_field_is_read_as_it_always_was():
+    """Its version says so; what it calls its rule does not matter."""
     lg = steep(K=12, seed=7)
-    for keep, own in ((BEFORE, "floor"), ("shell", "floor"), (CONTENDERS, "bar")):
-        kw = dict(keep=keep, step=1 / 2, depth=4)
+    for write, own in ((older, "floor"), (lambda *a, **k: older(*a, "shell", **k), "floor"), (rf.encode, "bar")):
+        kw = dict(write=write, step=1 / 2, depth=4)
+        other = {"bar": "floor", "floor": "bar"}[own]
         np.testing.assert_array_equal(restored(lg, **kw), restored(lg, absent=own, **kw))
+        assert (restored(lg, **kw) != restored(lg, absent=other, **kw)).any()
+    for version, bars in (("0.2", False), ("0.3", False), ("0.4", False), ("0.5", True)):
+        assert keeps_contenders({"version": version}) == bars
 
 
 def test_the_bar_leaves_the_stored_voxels_and_nearest_alone():
     lg = steep(seed=8)
     part = placed(rf.encode(lg, depth=3))
-    np.testing.assert_array_equal(rf.restore([part], grid=1.0, absent="bar").labels, lg.argmax(0).numpy() + 1)
-    a, b = (rf.restore([part], grid=0.4, interp="nearest", absent=k).labels for k in ("bar", "floor"))
+    np.testing.assert_array_equal(read_as([part], "bar", grid=1.0), lg.argmax(0).numpy() + 1)
+    a, b = (read_as([part], k, grid=0.4, interp="nearest") for k in ("bar", "floor"))
     np.testing.assert_array_equal(a, b)
 
 
 def test_the_bar_holds_on_a_world_grid_too():
     lg = torch.tensor(REAL)
-    part = placed(rf.encode(lg, keep=BEFORE))
+    part = placed(older(lg))
     c, s = np.cos(0.3), np.sin(0.3)
     turned = rf.Geometry(shape=(16, 16, 16), origin=(0.1, 0.1, 0.1),
                          directions=np.array([[1, 0, 0], [0, c, s], [0, -s, c]]) / 20)
-    seen = {k: (rf.restore([part], grid=turned, absent=k).labels == 4).sum() for k in ("floor", "bar")}
+    seen = {k: (read_as([part], k, grid=turned) == 4).sum() for k in ("floor", "bar")}
     assert seen["floor"] > 0 == seen["bar"]
-
-
-def test_another_word_for_absent_is_refused():
-    with pytest.raises(ValueError, match="'bar'"):
-        rf.restore([placed(rf.encode(steep()))], grid=1.0, absent="drop")
 
 
 # -- the GPU kernels against the torch path -------------------------------------------------
@@ -317,7 +323,7 @@ def test_the_contend_kernel_stores_what_the_torch_path_stores(monkeypatch, dev, 
         for lg in (steep(K=K, shape=shape, seed=seed, noise=0.5), steep(K=K, shape=shape, seed=seed).round()):
             lg = lg.to(dtype).to(dev)                       # the rounded one is full of ties
             for clip in (8.0, 3.7):
-                kw = dict(depth=depth, clip=clip, keep=CONTENDERS)
+                kw = dict(depth=depth, clip=clip)
                 before = spy.n
                 fast = rf.encode(lg, **kw)
                 assert (spy.n > before) == (depth <= kernel.NMAX), "the path taken"
@@ -331,19 +337,19 @@ def test_the_contend_kernel_stores_what_the_torch_path_stores(monkeypatch, dev, 
 
 
 @pytest.mark.parametrize("dev", KERNEL_DEVICES)
-@pytest.mark.parametrize("keep", [BEFORE, CONTENDERS])
-@pytest.mark.parametrize("absent", ["bar", "floor", "auto"])
+@pytest.mark.parametrize("write", [older, rf.encode])
+@pytest.mark.parametrize("absent", ["bar", "floor", None])
 @pytest.mark.parametrize("K", [12, 300])
-def test_the_restore_kernel_bars_what_the_torch_path_bars(monkeypatch, dev, keep, absent, K):
+def test_the_restore_kernel_bars_what_the_torch_path_bars(monkeypatch, dev, write, absent, K):
     kernel = kernels(dev)[1]
     spy = Spy(kernel.run_ranked)
     monkeypatch.setattr(kernel, "run_ranked", spy)
     for seed in range(3):
         for lg in (steep(K=K, shape=(5, 6, 7), seed=seed), steep(K=K, shape=(5, 6, 7), seed=seed).round()):
-            parts = [placed(rf.encode(lg, depth=4, keep=keep)), placed(rf.encode(lg.flip(0), depth=4, keep=BEFORE))]
+            parts = [placed(write(lg, depth=4)), placed(older(lg.flip(0), depth=4))]
             for some in (parts[:1], parts):                 # one field, and one painted over another
                 for step in (1.0, 1 / 2, 0.37):
                     before = spy.n
-                    fast = rf.restore(some, grid=step, absent=absent, device=dev).labels
+                    fast = read_as(some, absent, grid=step, device=dev)
                     assert spy.n == before + len(some), "the kernel must have run"
-                    np.testing.assert_array_equal(fast, rf.restore(some, grid=step, absent=absent).labels)
+                    np.testing.assert_array_equal(fast, read_as(some, absent, grid=step))

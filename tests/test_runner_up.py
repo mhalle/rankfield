@@ -1,4 +1,4 @@
-"""``keep="shell+runner-up"``: next to a boundary the true runner-up is kept past the clip.
+"""The runner-up: next to a boundary the true runner-up is kept past the clip.
 
 Checked against the logits voxel by voxel, not against the encoder's own helpers."""
 from __future__ import annotations
@@ -8,9 +8,8 @@ import pytest
 import torch
 
 import rankfield as rf
-from conftest import devices, logits
+from conftest import devices, logits, older
 
-DIGESTS = {"shell": "997cf11b69fc5b26", "clip": "8e5a8012aab6ed0c"}
 STEEP = 6.0      # scales the fixture until many runners-up are past the clip
 
 
@@ -31,10 +30,8 @@ def _truth(lg):
 @pytest.mark.parametrize("depth", [3, 4, 6])
 def test_the_runner_up_is_kept_next_to_a_boundary_and_nothing_else_moves(depth, dev):
     lg = logits(K=9, shape=(7, 9, 11), noise=0.5) * STEEP
-    a = rf.encode(lg.to(dev), depth=depth, keep="shell")
-    b = rf.encode(lg.to(dev), depth=depth)
+    a, b = (older(lg.to(dev), rule, depth=depth) for rule in ("shell", "runner-up"))      # before the contenders
     order, gaps, near = _truth(lg)
-    assert b.meta["keep"] == "shell+runner-up"
     changed = (a.ranks != b.ranks).any(0)
     assert changed.any() and not changed[~near].any()
     free = a.ranks[-1] == 0
@@ -62,7 +59,7 @@ def test_the_margin_beside_a_boundary_is_the_lead_over_the_runner_up():
     far = torch.full((n,), -900.0)
     lg = torch.stack([l0, l1, l2, far, far - 1, far - 2, far - 3])[:, None, None, :]
     true = 12.0                                    # at voxel 4, the lead of 0 over 2
-    old, new = (rf.margin(rf.encode(lg, depth=4, keep=k), 0).ravel()[4] for k in ("shell", "shell+runner-up"))
+    old, new = (rf.margin(older(lg, k, depth=4), 0).ravel()[4] for k in ("shell", "runner-up"))
     assert abs(new - true) < 0.3
     assert old > 30, "the fixture must show what plain shell gets wrong"
 
@@ -75,23 +72,9 @@ def test_a_tie_for_runner_up_goes_to_the_lowest_class():
     assert rf.encode(lg, depth=4).ranks[1].ravel()[2] == 3 + 1
 
 
-def test_the_other_rules_write_what_they_did():
-    """Bytes of 0.3.12's two rules on this input, as a digest."""
-    import hashlib
-    lg = (logits(K=9, shape=(7, 9, 11)) * 64).round() / 64 * 4.0
-    for keep, want in DIGESTS.items():
-        c = rf.encode(lg, depth=4, keep=keep)
-        assert hashlib.sha256(c.ranks.tobytes() + c.support.tobytes()).hexdigest()[:16] == want
-
-
 def test_no_plane_to_spare_and_a_plane_per_class_are_unaffected():
     lg = logits(K=5) * STEEP
     for depth in (1, 2, 5):                        # at 2, a shell class always has the second plane
-        a, b = (rf.encode(lg, depth=depth, keep=k) for k in ("shell", "shell+runner-up"))
+        a, b = (older(lg, k, depth=depth) for k in ("shell", "runner-up"))
         np.testing.assert_array_equal(a.ranks, b.ranks)
         np.testing.assert_array_equal(a.support, b.support)
-
-
-def test_an_unknown_rule_names_the_ones_there_are():
-    with pytest.raises(ValueError, match="shell\\+runner-up"):
-        rf.encode(logits(), keep="nearest")

@@ -13,7 +13,7 @@ import math
 import pytest
 
 import rankfield as rf
-from rankfield.restore import _same_record
+from rankfield.restorer import _same_record
 from conftest import logits
 
 SHAPE = (6, 10, 12)
