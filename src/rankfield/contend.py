@@ -31,8 +31,8 @@ MARGIN = 1.0             # logits short of winning that still count as contendin
 PASSES = 2
 POINTS = 5               # places read along each axis of a cell: 0, 1/4, .. 1
 _WORKING_BYTES = 1 << 26        # what a batch of cells may allocate; no byte of the output depends on it
-#: Off, MPS takes the torch path; tests compare the Metal kernel to it.
-METAL_CONTEND = True
+#: Off, every device takes the torch path; tests compare the Metal and Triton kernels to it.
+KERNELS = True
 _CORNERS = tuple((z, y, x) for z in (0, 1) for y in (0, 1) for x in (0, 1))
 
 
@@ -157,7 +157,7 @@ class Pass:
         found = [torch.zeros(0, dtype=torch.int64, device=at.device)]
         bits = 1 << torch.arange(8, device=at.device)
         N = int(idx.shape[0])
-        batch = max(1, _WORKING_BYTES // (8 * N * 5))
+        batch = max(1, _WORKING_BYTES // (8 * (1 << (N - 1).bit_length()) * 5))
         for s in range(0, int(at.shape[0]), batch):
             some = at[s:s + batch]
             cls, ask = kernel.in_cells(some, idx, gaps, kept, gap_range=self.range, step=self.step,
@@ -194,11 +194,14 @@ class Pass:
 
 def _kernel(device, N: int):
     """The kernel that finds a cell's contenders on this device, if there is one for ``N`` planes."""
-    if torch.device(device).type == "mps" and METAL_CONTEND:
-        from .backends import metal_contend
-        if N <= metal_contend.NMAX and metal_contend.available():
-            return metal_contend
-    return None
+    kind = torch.device(device).type
+    if not KERNELS or kind not in ("mps", "cuda"):
+        return None
+    if kind == "mps":
+        from .backends import metal_contend as kernel
+    else:
+        from .backends import triton_contend as kernel
+    return kernel if N <= kernel.NMAX and kernel.available() else None
 
 
 def _weights(device) -> torch.Tensor:

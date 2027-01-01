@@ -160,8 +160,9 @@ the full logits; a lost one is the reverse:
 | **contenders, `absent="bar"`** | **1.01** | **14** | **8** | **0.008 mm** |
 
 The 14 left are single voxels and are there at every clip; the floor made none of them. That is one
-model; MR and other models have not been measured. The numbers are from a trial of the rule outside
-this repository. On one of the 12 scans this code gives the trial's counts exactly.
+model; MR and other models have not been measured. The first and last rows are this code's, on an
+A10; the others are from a trial of the rule outside this repository, which gave the same counts for
+those two.
 
 An older reader decodes these fields and restores them at the floor, the fifth row. No byte changed
 meaning, so the version did not change.
@@ -281,7 +282,6 @@ candidate's deficit is blended with the eight trilinear weights (zero where it w
 its level where it trailed, minus the clip where absent); the largest wins. Cells whose
 eight corners share a winner take it outright. With `absent="bar"`, a class that a corner of any
 weight does not store is no candidate unless it is the stored winner at another; see "Contenders".
-The CUDA kernel does not have this rule yet, and such a restore takes the torch path there.
 
 *Ties.* Equal float32 sums - the byte quantum makes them - go to the candidate with more
 winner mass (the weight of the corners where it is rank 0), then to the lower class index.

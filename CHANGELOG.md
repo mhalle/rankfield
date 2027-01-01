@@ -9,7 +9,8 @@
   `"floor"` as before, `"auto"` (the default) `"bar"` for fields written with the new rule only. On
   12 CTs, 480 false pieces became 14, all single voxels, for 1 % more bytes; docs/format.md,
   "Contenders". What `encode` writes by default, and how existing fields restore, do not change. Metal
-  has kernels for both halves; CUDA runs them through torch for now.
+  and CUDA have kernels for both halves. On an A10 a restore takes as long as before, and encoding
+  those CTs takes 189 ms on average instead of 108.
 
 ## 0.3.13 - 2026-12-31
 

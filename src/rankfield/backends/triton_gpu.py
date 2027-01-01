@@ -4,7 +4,8 @@ Pass one settles every output voxel whose eight corners share a winner and flags
 pass two decides the flagged ones from the candidates at the eight corners, blending each
 candidate's deficit with the same weights in the same order as the torch path. Fused
 multiply-add is off (``enable_fp_fusion=False``) and levels come from a 256-entry table, so
-the decisions match the torch and Metal paths bit for bit.
+the decisions match the torch and Metal paths bit for bit. With ``bar``, a class that a corner of
+any weight does not store is out unless it wins at another.
 """
 from __future__ import annotations
 
@@ -93,7 +94,7 @@ if triton is not None:
     @triton.jit
     def ranked_decide(ranks_ptr, support_ptr, levels_ptr, idx_ptr, z0_ptr, z1_ptr, zf_ptr,
                       y0_ptr, y1_ptr, yf_ptr, x0_ptr, x1_ptr, xf_ptr, lut_ptr, out_ptr,
-                      N, Zs, Ys, Xs, Ya, Xa, n_idx, clip, PAINT: tl.constexpr, BLOCK: tl.constexpr):
+                      N, Zs, Ys, Xs, Ya, Xa, n_idx, clip, PAINT: tl.constexpr, BAR: tl.constexpr, BLOCK: tl.constexpr):
         pid = tl.program_id(0)
         k = pid * BLOCK + tl.arange(0, BLOCK)
         mask = k < n_idx
@@ -156,6 +157,7 @@ if triton is not None:
                 live = c != 0
                 val = tl.zeros((BLOCK,), tl.float32)
                 mass = tl.zeros((BLOCK,), tl.float32)
+                lacking = tl.zeros((BLOCK,), tl.int32)
                 for q2 in tl.static_range(8):
                     if q2 == 0:
                         bq2 = b0
@@ -194,6 +196,10 @@ if triton is not None:
                         d = tl.where(hit, lvl, d)
                         found = found | hit
                     val = val + wq2 * d
+                    if BAR:
+                        lacking = lacking | (~found & (wq2 > 0.0)).to(tl.int32)
+                if BAR:
+                    live = live & ((lacking == 0) | (mass > 0.0))
                 val = tl.where(live, val, float("-inf"))
                 tie = (val == best_v) & ((mass > best_m) | ((mass == best_m) & (c < best_c)))
                 take = (val > best_v) | tie
@@ -210,7 +216,9 @@ if triton is not None:
 
 @no_grad
 def run_ranked(ranks: torch.Tensor, support: torch.Tensor, out: torch.Tensor, tables, lut, *,
-               levels, clip: float, paint: bool, background: int = 0, block: int = 256) -> None:
+               levels, clip: float, paint: bool, background: int = 0, block: int = 256,
+               bar: bool = False) -> None:
+    """``metal.run_ranked``'s counterpart; ``bar`` is ``restore(absent="bar")``."""
     if not available():
         raise RuntimeError(f"rankfield.backends.triton_gpu: {why_unavailable()}")
     if ranks.device.type != "cuda" or out.device.type != "cuda":
@@ -265,5 +273,5 @@ def run_ranked(ranks: torch.Tensor, support: torch.Tensor, out: torch.Tensor, ta
     if n_idx:
         ranked_decide[(triton.cdiv(n_idx, block),)](
             ranks, support, lv_t, idx, z0, z1, zf, y0, y1, yf, x0, x1, xf, lut_t, out,
-            N, Zs, Ys, Xs, Ya, Xa, n_idx, float(clip), PAINT=bool(paint), BLOCK=block,
+            N, Zs, Ys, Xs, Ya, Xa, n_idx, float(clip), PAINT=bool(paint), BAR=bool(bar), BLOCK=block,
             enable_fp_fusion=False)
