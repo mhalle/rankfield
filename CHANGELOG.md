@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-31
 
 - **Format 0.5: no more false pieces between samples.** A class a voxel does not store reads at the
   clip there however far behind it is, so it could win between two other classes that are far apart.
@@ -15,7 +15,7 @@
   entry.
 - **Renamed: the modules `rankfield.encode` and `rankfield.restore`** are `rankfield.encoder` and
   `rankfield.restorer`. The functions of the same names hid them. Everything in `rankfield`'s own
-  namespace is where it was.
+  namespace is where it was. haversack 0.19.0 imports the old name and needs rankfield 0.3.13.
 
 ## 0.3.13 - 2026-12-31
 
