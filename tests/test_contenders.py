@@ -160,9 +160,11 @@ def test_tied_winners_are_the_same_wherever_the_slabs_are_cut(dev, depth):
     lg = steep(K=12, shape=(9, 10, 11), noise=3).div(8).round()
     top = lg.max(0, keepdim=True).values
     assert ((lg == top).sum(0) > 1).float().mean() > 0.1
-    want = rf.encode(lg, depth=depth, slab=9)
-    for slab in (1, 2, 4, 9):
-        same(rf.encode(lg.to(dev), depth=depth, slab=slab), want)
+    cpu, whole = rf.encode(lg, depth=depth, slab=9), rf.encode(lg.to(dev), depth=depth, slab=9)
+    np.testing.assert_array_equal(whole.ranks, cpu.ranks)
+    np.testing.assert_array_equal(whole.support, cpu.support)       # the tail may be a step off: it comes out of exp()
+    for slab in (1, 2, 4):
+        same(rf.encode(lg.to(dev), depth=depth, slab=slab), whole)
 
 
 @pytest.mark.parametrize("dev", devices())

@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **Encoding is faster**, by about a sixth for a 118-class CT on an M-series Mac, and writes the same bytes. The cells
+- **Encoding is faster**, by about a sixth for a 118-class CT on an M-series Mac and an eighth on an A10, and writes the
+  same bytes. The cells
   that may hold a contender are found without a copy of the volume for each corner, contenders are added in
   place, and a slab's winners are found once.
 
