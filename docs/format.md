@@ -281,8 +281,7 @@ candidate's deficit is blended with the eight trilinear weights (zero where it w
 its level where it trailed, minus the clip where absent); the largest wins. Cells whose
 eight corners share a winner take it outright. With `absent="bar"`, a class that a corner of any
 weight does not store is no candidate unless it is the stored winner at another; see "Contenders".
-The Metal and CUDA kernels do not have this rule yet, and such a restore takes the torch path on
-their devices.
+The CUDA kernel does not have this rule yet, and such a restore takes the torch path there.
 
 *Ties.* Equal float32 sums - the byte quantum makes them - go to the candidate with more
 winner mass (the weight of the corners where it is rank 0), then to the lower class index.

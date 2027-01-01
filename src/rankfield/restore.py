@@ -240,8 +240,7 @@ def restore(parts, *, grid="input", interp: str = "linear", roi=None, device=Non
         raise ValueError(f"a label of {max_label} does not fit uint16")
     dtype = np.uint8 if max_label < 256 else np.uint16
     maps = [_world_map(p, world) if world is not None else None for p in parts]
-    # the kernels read an absent class at the floor; barring one is the torch path's
-    gpu = (interp == "linear" and not any(_bars(p, absent) for p in parts) and _gpu_kernel(dev, parts)
+    gpu = (interp == "linear" and _gpu_kernel(dev, parts, any(_bars(p, absent) for p in parts))
            and all(m is None or isinstance(m, Mapping) for m in maps))
     if gpu:
         out_t = torch.zeros(out_shape, dtype=torch.uint8 if dtype is np.uint8 else torch.uint16, device=dev)
@@ -279,13 +278,14 @@ def _world_map(part: Part, world: Geometry):
     return aff.separable or aff
 
 
-def _gpu_kernel(dev, parts) -> bool:
+def _gpu_kernel(dev, parts, bar: bool) -> bool:
     if dev.type == "mps":
         from .backends import metal
         return metal.available() and all(p.field.depth <= metal.RANKED_NMAX for p in parts)
     if dev.type == "cuda":
         from .backends import triton_gpu
-        return triton_gpu.available()
+        # this kernel reads an absent class at the floor; barring one is the torch path's
+        return not bar and triton_gpu.available()
     return False
 
 
@@ -338,20 +338,24 @@ def _restore_part(part: Part, grid_out: Grid, box, interp, out, *, paint, dev, s
          else np.zeros((0,) + R.shape[1:], np.uint8))
     shifted = [_shifted(i0, i1, fv, lo) for (i0, i1, fv), (lo, _) in zip(tabs, (sz, sy, sx))]
     if gpu:
-        _restore_part_gpu(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev)
+        _restore_part_gpu(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev, bar)
         return
     _restore_part_torch(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev, slab_voxels, interp, bar)
 
 
-def _restore_part_gpu(R, S, shifted, lut_np, lut_levels, clip, out_t, paint, dev):
+def _restore_part_gpu(R, S, shifted, lut_np, lut_levels, clip, out_t, paint, dev, bar=False):
     from .backends import metal, triton_gpu
     Rt = torch.from_numpy(R).to(dev)
     if Rt.dtype not in (torch.uint8, torch.uint16):
         Rt = Rt.to(torch.uint16)
     St = torch.from_numpy(S).to(dev)
     tables = tuple(AxisTable(i0, i1, fv, fv.astype(np.float64)) for i0, i1, fv in shifted)
-    runner = metal.run_ranked if dev.type == "mps" else triton_gpu.run_ranked
-    runner(Rt, St, out_t, tables, lut_np, levels=lut_levels, clip=clip, paint=paint)
+    if dev.type == "mps":
+        metal.run_ranked(Rt, St, out_t, tables, lut_np, levels=lut_levels, clip=clip, paint=paint, bar=bar)
+        return
+    if bar:
+        raise NotImplementedError("the CUDA kernel has no bar; restore() takes the torch path for it")
+    triton_gpu.run_ranked(Rt, St, out_t, tables, lut_np, levels=lut_levels, clip=clip, paint=paint)
 
 
 def _restore_part_torch(R, S, shifted, lut_np, lut_levels, clip, out, paint, dev, slab_voxels, interp, bar=False):

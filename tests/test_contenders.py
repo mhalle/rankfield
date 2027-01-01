@@ -278,3 +278,62 @@ def test_the_bar_holds_on_a_world_grid_too():
 def test_another_word_for_absent_is_refused():
     with pytest.raises(ValueError, match="'bar'"):
         rf.restore([placed(rf.encode(steep()))], grid=1.0, absent="drop")
+
+
+# -- the Metal kernels against the torch path -----------------------------------------------
+
+MPS = [pytest.param("mps", marks=[] if "mps" in devices() else pytest.mark.skip("no MPS"))]
+
+
+class Spy:
+    """Counts a function's calls and passes them on."""
+    def __init__(self, f):
+        self.f, self.n = f, 0
+
+    def __call__(self, *a, **kw):
+        self.n += 1
+        return self.f(*a, **kw)
+
+
+@pytest.mark.parametrize("dev", MPS)
+@pytest.mark.parametrize("K,depth,shape", [(9, 2, (5, 6, 7)), (9, 6, (5, 6, 7)), (14, 8, (6, 7, 8)), (14, 9, (6, 7, 8)),
+                                           (300, 6, (4, 5, 6)), (9, 5, (1, 9, 8)), (9, 5, (1, 1, 12))])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_the_contend_kernel_stores_what_the_torch_path_stores(monkeypatch, dev, K, depth, shape, dtype):
+    from rankfield.backends import metal_contend
+    spy = Spy(metal_contend.in_cells)
+    monkeypatch.setattr(metal_contend, "in_cells", spy)
+    for seed in range(3):
+        for lg in (steep(K=K, shape=shape, seed=seed, noise=0.5), steep(K=K, shape=shape, seed=seed).round()):
+            lg = lg.to(dtype).to(dev)                       # the rounded one is full of ties
+            for clip in (8.0, 3.7):
+                kw = dict(depth=depth, clip=clip, keep=CONTENDERS)
+                before = spy.n
+                fast = rf.encode(lg, **kw)
+                assert (spy.n > before) == (depth <= metal_contend.NMAX), "the path taken"
+                with monkeypatch.context() as m:
+                    m.setattr(contend, "METAL_CONTEND", False)
+                    before = spy.n
+                    slow = rf.encode(lg, **kw)
+                    assert spy.n == before
+                same(fast, slow)
+                np.testing.assert_array_equal(fast.ranks, rf.encode(lg.cpu(), **kw).ranks)
+
+
+@pytest.mark.parametrize("dev", MPS)
+@pytest.mark.parametrize("keep", [BEFORE, CONTENDERS])
+@pytest.mark.parametrize("absent", ["bar", "floor", "auto"])
+@pytest.mark.parametrize("K", [12, 300])
+def test_the_restore_kernel_bars_what_the_torch_path_bars(monkeypatch, dev, keep, absent, K):
+    from rankfield.backends import metal
+    spy = Spy(metal.run_ranked)
+    monkeypatch.setattr(metal, "run_ranked", spy)
+    for seed in range(3):
+        for lg in (steep(K=K, shape=(5, 6, 7), seed=seed), steep(K=K, shape=(5, 6, 7), seed=seed).round()):
+            parts = [placed(rf.encode(lg, depth=4, keep=keep)), placed(rf.encode(lg.flip(0), depth=4, keep=BEFORE))]
+            for some in (parts[:1], parts):                 # one field, and one painted over another
+                for step in (1.0, 1 / 2, 0.37):
+                    before = spy.n
+                    fast = rf.restore(some, grid=step, absent=absent, device=dev).labels
+                    assert spy.n == before + len(some), "the kernel must have run"
+                    np.testing.assert_array_equal(fast, rf.restore(some, grid=step, absent=absent).labels)

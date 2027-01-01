@@ -31,6 +31,8 @@ MARGIN = 1.0             # logits short of winning that still count as contendin
 PASSES = 2
 POINTS = 5               # places read along each axis of a cell: 0, 1/4, .. 1
 _WORKING_BYTES = 1 << 26        # what a batch of cells may allocate; no byte of the output depends on it
+#: Off, MPS takes the torch path; tests compare the Metal kernel to it.
+METAL_CONTEND = True
 _CORNERS = tuple((z, y, x) for z in (0, 1) for y in (0, 1) for x in (0, 1))
 
 
@@ -44,6 +46,7 @@ class Planes:
     kept: torch.Tensor                                  # (N, n, Y, X) bool
     masses: list = field(default_factory=list)          # (n, Y, X) partition functions, one per tail
     logits: list = field(default_factory=list)          # (K, m, Y, X) tensors that hold the n planes in order
+    changed: torch.Tensor | None = None                 # (n, Y, X) bool: where the last pass added; None: no pass yet
 
     @property
     def count(self) -> int:
@@ -59,18 +62,20 @@ class Planes:
             if m > left:
                 b.append(t[:, max(left, 0):])
             left -= m
-        return (Planes(self.idx[:, :n], self.gaps[:, :n], self.kept[:, :n], [m[:n] for m in self.masses], a),
-                Planes(self.idx[:, n:], self.gaps[:, n:], self.kept[:, n:], [m[n:] for m in self.masses], b))
+        ca, cb = (None, None) if self.changed is None else (self.changed[:n], self.changed[n:])
+        return (Planes(self.idx[:, :n], self.gaps[:, :n], self.kept[:, :n], [m[:n] for m in self.masses], a, ca),
+                Planes(self.idx[:, n:], self.gaps[:, n:], self.kept[:, n:], [m[n:] for m in self.masses], b, cb))
 
     def held(self) -> Planes:
         """A copy that keeps no larger tensor alive."""
         return Planes(self.idx.clone(), self.gaps.clone(), self.kept.clone(), [m.clone() for m in self.masses],
-                      [t.clone() for t in self.logits])
+                      [t.clone() for t in self.logits], None if self.changed is None else self.changed.clone())
 
     @staticmethod
     def join(a: Planes, b: Planes) -> Planes:
         return Planes(torch.cat([a.idx, b.idx], 1), torch.cat([a.gaps, b.gaps], 1), torch.cat([a.kept, b.kept], 1),
-                      [torch.cat([m, n], 0) for m, n in zip(a.masses, b.masses)], a.logits + b.logits)
+                      [torch.cat([m, n], 0) for m, n in zip(a.masses, b.masses)], a.logits + b.logits,
+                      None if a.changed is None else torch.cat([a.changed, b.changed], 0))
 
 
 class Pass:
@@ -124,6 +129,13 @@ class Pass:
         mixed = torch.zeros_like(first, dtype=torch.bool)
         for c in _CORNERS[1:]:
             mixed |= corner(win, c) != first
+        if p.changed is not None:
+            # a cell the last pass left alone asks for what it asked then, and was refused for want of a plane
+            touched = torch.zeros_like(mixed)
+            for c in _CORNERS:
+                touched |= corner(p.changed, c)
+            mixed &= touched
+            del touched
         cells = mixed.nonzero()                                                     # (cells, 3), the lower corner
         del mixed, first
         at = torch.stack([(torch.stack([(upper if hi else lower)[a][cells[:, a]] for a, hi in enumerate(c)])
@@ -131,11 +143,30 @@ class Pass:
         del cells
         found = [torch.zeros(0, dtype=torch.int64, device=dev)]
         flat = (p.idx.reshape(N, -1), p.gaps.reshape(N, -1), p.kept.reshape(N, -1))
+        kernel = _kernel(dev, N)
+        if kernel is not None:
+            return self._by_kernel(kernel, at, *flat)
         w = _weights(dev)
         # two planes of (places, entries) float32 and one of bool, and the sort of the entries
         batch = max(1, _WORKING_BYTES // (min(8 * N, self.K) * (9 * POINTS ** 3 + 80) + 200 * N))
         for s in range(0, int(at.shape[0]), batch):
             found.append(self._in_cells(at[s:s + batch], *flat, w))
+        return torch.cat(found)
+
+    def _by_kernel(self, kernel, at, idx, gaps, kept):
+        found = [torch.zeros(0, dtype=torch.int64, device=at.device)]
+        bits = 1 << torch.arange(8, device=at.device)
+        N = int(idx.shape[0])
+        batch = max(1, _WORKING_BYTES // (8 * N * 5))
+        for s in range(0, int(at.shape[0]), batch):
+            some = at[s:s + batch]
+            cls, ask = kernel.in_cells(some, idx, gaps, kept, gap_range=self.range, step=self.step,
+                                       absent=-int(np.rint(self.clip * self.step)),
+                                       margin=int(np.rint(MARGIN * self.step)) * (POINTS - 1) ** 3, points=POINTS)
+            cell, slot = ask.nonzero(as_tuple=True)
+            one, corner = (ask[cell, slot].long()[:, None] & bits).nonzero(as_tuple=True)
+            cell, slot = cell[one], slot[one]
+            found.append(some[cell, corner] * self.K + cls[cell, slot].long())
         return torch.cat(found)
 
     def _in_cells(self, at, idx, gaps, kept, w):
@@ -161,6 +192,15 @@ class Pass:
         return torch.unique(at[add[0], add[2]] * self.K + name[:, 1:][add[0], add[1]] - 1)
 
 
+def _kernel(device, N: int):
+    """The kernel that finds a cell's contenders on this device, if there is one for ``N`` planes."""
+    if torch.device(device).type == "mps" and METAL_CONTEND:
+        from .backends import metal_contend
+        if N <= metal_contend.NMAX and metal_contend.available():
+            return metal_contend
+    return None
+
+
 def _weights(device) -> torch.Tensor:
     """``(8, places)``: each corner's trilinear weight at each place, times ``(POINTS - 1) ** 3``."""
     t = torch.arange(POINTS, dtype=torch.float32, device=device)
@@ -172,9 +212,10 @@ def _weights(device) -> torch.Tensor:
 def _add(p: Planes, want: torch.Tensor, K: int) -> Planes:
     """Keep the classes of ``want`` (``voxel * K + class``, ascending) as well, nearest first
     while planes are free. Nothing kept is dropped, and the winner stays first."""
-    if not want.numel():
-        return p
     N, n, Y, X = (int(v) for v in p.idx.shape)
+    changed = torch.zeros((n, Y, X), dtype=torch.bool, device=want.device)
+    if not want.numel():
+        return Planes(p.idx, p.gaps, p.kept, p.masses, p.logits, changed)
     voxel, cls = want // K, want % K
     top = p.idx[0].reshape(-1)[voxel]
     gap = torch.empty(len(want), dtype=torch.float32, device=want.device)
@@ -196,6 +237,7 @@ def _add(p: Planes, want: torch.Tensor, K: int) -> Planes:
     fits = plane < N
     at = (plane[fits], here[fits])
     idx[at], gaps[at], kept[at] = cls[fits], gap[fits], True
+    changed.reshape(-1)[voxel[fits]] = True
     # by gap, then class, with the dropped behind: as the encoder orders them
     key = torch.where(kept, gaps, torch.full_like(gaps, float("inf")))
     perm = torch.sort(idx, dim=0, stable=True).indices
@@ -205,4 +247,4 @@ def _add(p: Planes, want: torch.Tensor, K: int) -> Planes:
         whole = whole.reshape(N, -1).clone()
         whole[:, which] = torch.gather(part, 0, perm)
         out.append(whole.reshape(N, n, Y, X))
-    return Planes(*out, p.masses, p.logits)
+    return Planes(*out, p.masses, p.logits, changed)

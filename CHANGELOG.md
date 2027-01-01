@@ -8,8 +8,8 @@
   cell, and `restore(absent=...)` says whether a class some corner lacks may win: `"bar"` no,
   `"floor"` as before, `"auto"` (the default) `"bar"` for fields written with the new rule only. On
   12 CTs, 480 false pieces became 14, all single voxels, for 1 % more bytes; docs/format.md,
-  "Contenders". What `encode` writes by default, and how existing fields restore, do not change. Runs
-  on every device through torch; the Metal and CUDA kernels do not have it yet.
+  "Contenders". What `encode` writes by default, and how existing fields restore, do not change. Metal
+  has kernels for both halves; CUDA runs them through torch for now.
 
 ## 0.3.13 - 2026-12-31
 

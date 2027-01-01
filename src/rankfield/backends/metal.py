@@ -4,7 +4,8 @@ One thread per output voxel over the RANK and SUPPORT planes. The candidates are
 classes stored at the eight corners; each candidate's deficit (0 where it won, minus its
 level where it trailed, minus the clip where absent) is blended with the same eight
 weights, in the same order, as the torch path in ``rankfield.restore``, with fp contraction
-off, so the two agree bit for bit. Levels come from a 256-entry table, never a formula.
+off, so the two agree bit for bit. Levels come from a 256-entry table, never a formula. With
+``bar``, a class that a corner of any weight does not store is out unless it wins at another.
 """
 from __future__ import annotations
 
@@ -48,6 +49,7 @@ kernel void {NAME}(
     const int Ya = iparams[5], Xa = iparams[6];
     const int z_offset = iparams[7];
     const int paint = iparams[9], background = iparams[10];
+    const bool bar = iparams[11] != 0;
     const float clip = fparams[0];
 
     const uint plane_out = (uint)Xa * (uint)Ya;
@@ -101,19 +103,24 @@ kernel void {NAME}(
                 seen[n_seen++] = c;
                 float val = 0.0f;
                 float mass = 0.0f;
+                bool lacking = false;
                 for (int q2 = 0; q2 < 8; q2++) {
                     float d = -clip;
+                    bool held = false;
                     for (int j2 = 0; j2 < N; j2++) {
                         const int r = (int)ranks[(long)j2 * cs + b[q2]];
                         if (r == 0) break;
                         if (r == c) {
+                            held = true;
                             d = (j2 == 0) ? 0.0f : -levels[(int)support[(long)(j2 - 1) * cs + b[q2]]];
                             break;
                         }
                     }
+                    lacking = lacking || (!held && w[q2] > 0.0f);
                     val = val + w[q2] * d;
                     mass = mass + w[q2] * (((int)ranks[b[q2]] == c) ? 1.0f : 0.0f);
                 }
+                if (bar && lacking && !(mass > 0.0f)) continue;
                 if (val > best_v || (val == best_v && (mass > best_m || (mass == best_m && c < best_c)))) {
                     best_v = val; best_m = mass; best_c = c;
                 }
@@ -167,10 +174,10 @@ def fp_contract() -> str | None:
 @no_grad
 def run_ranked(ranks: torch.Tensor, support: torch.Tensor, out: torch.Tensor, tables, lut, *,
                levels, clip: float, paint: bool, background: int = 0, slab_voxels: int = 1 << 26,
-               group_size: int = 256) -> None:
+               group_size: int = 256, bar: bool = False) -> None:
     """``ranks`` (N, Zt, Yt, Xt) uint8/uint16 and ``support`` (N-1, ...) uint8 on 'mps' ->
     labels into ``out`` (uint8/uint16, same device) through the host tables, the label LUT
-    and the 256-entry ``levels`` table."""
+    and the 256-entry ``levels`` table. ``bar`` is ``restore(absent="bar")``."""
     if ranks.device.type != "mps" or out.device.type != "mps" or support.device.type != "mps":
         raise ValueError("rankfield.backends.metal: ranks, support and out must be on the 'mps' device")
     rt = {torch.uint8: "uchar", torch.uint16: "ushort"}.get(ranks.dtype)
@@ -225,6 +232,7 @@ def run_ranked(ranks: torch.Tensor, support: torch.Tensor, out: torch.Tensor, ta
     for z_off in range(0, Za, planes_per_launch):
         nz = min(planes_per_launch, Za - z_off)
         n_slab = nz * plane
-        iparams = torch.tensor([N, Zt, Yt, Xt, Za, Ya, Xa, z_off, n_slab, int(bool(paint)), int(background)],
+        iparams = torch.tensor([N, Zt, Yt, Xt, Za, Ya, Xa, z_off, n_slab, int(bool(paint)), int(background),
+                                int(bool(bar))],
                                dtype=torch.int32, device=dev)
         kernel(ranks, support, lv_t, iparams, fparams, *bufs, lut_t, out, threads=n_slab, group_size=group_size)
