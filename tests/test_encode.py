@@ -5,7 +5,7 @@ import torch
 import torch.utils._python_dispatch
 
 import rankfield as rf
-from conftest import logits, older_writer, uniform02
+from conftest import devices, logits, older_writer, uniform02
 
 
 class TestPlanes:
@@ -412,3 +412,14 @@ class TestRegions:
         """0 and -2 used to be quietly taken as 1."""
         with pytest.raises(ValueError, match="slab"):
             rf.encode_regions(logits(K=3, shape=(4, 5, 6)), slab=slab)
+
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("dtype,most", [(np.uint8, 255), (np.uint16, 65535)])
+@pytest.mark.parametrize("held_as", [torch.int32, torch.float32])
+def test_stored_numbers_cross_to_the_host_whole(dev, dtype, most, held_as):
+    from rankfield.encoder import _to_host
+    want = np.arange(most + 1)
+    got = _to_host(torch.arange(most + 1, dtype=held_as, device=dev), dtype)
+    assert got.dtype == dtype
+    np.testing.assert_array_equal(got, want)

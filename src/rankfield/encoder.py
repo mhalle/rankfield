@@ -309,6 +309,15 @@ def encode(logits: torch.Tensor, *, depth: int = DEFAULT_DEPTH, clip: float = CL
 _UNBOUNDED_PLANES = 1 << 30
 
 
+def _to_host(t: torch.Tensor, dtype) -> np.ndarray:
+    """Whole numbers that fit ``dtype``, uint8 or uint16, as that array. They are narrowed on their own
+    device, so no more crosses to the host than is stored."""
+    if np.dtype(dtype) == np.uint8:
+        return t.to(torch.uint8).cpu().numpy()
+    # torch's uint16 is not on every device: the same 16 bits cross as int16
+    return t.to(torch.int32).to(torch.int16).cpu().numpy().view(np.uint16)
+
+
 class _Planes:
     """One output array, ``(*lead, Z, Y, X)``, written a slab at a time: preallocated when the
     plane count is known, else gathered and joined once at the end."""
@@ -585,15 +594,15 @@ class Encoder(_Stream):
         tail, tails, masses = self._tail, self._tails, list(planes.masses)
         z_full = masses.pop(0) if tail is not None else None
         z_temps = dict(zip(tails, masses))
-        r = (idx + 1).to(torch.int32)
+        r = idx.to(torch.int32) + 1
         if N > 1:
             sup = byte_of_gap(g_sel[1:], meta).round()
             # a kept class stays a class even past the range (byte 1); a dropped one is
             # the sentinel in both arrays
             sup = torch.where(kept[1:], sup.clamp(min=1.0), torch.zeros_like(sup))
             r[1:][~kept[1:]] = 0
-            self._support.write(z0, sup.to(torch.uint8).cpu().numpy())
-        self._ranks.write(z0, r.cpu().numpy().astype(self._ranks.dtype, copy=False))
+            self._support.write(z0, _to_host(sup, np.uint8))
+        self._ranks.write(z0, _to_host(r, self._ranks.dtype))
         if tail is not None:
             # Summed in class order, one add at a time: a device's own reduction order would
             # move the rounded value between machines. That buys the RANK and SUPPORT planes
@@ -608,14 +617,14 @@ class Encoder(_Stream):
             kept_mass[~kept] = 0.0
             t = ((z_full - _ordered_sum(kept_mass)) / z_full).clamp(0, 1)
             self._max_tail = max(self._max_tail, float(t.max()))
-            tail.write(z0, (t * TAIL_MAX).round().cpu().numpy().astype(np.uint16))
+            tail.write(z0, _to_host((t * TAIL_MAX).round(), np.uint16))
         for temp, arr in tails.items():
             z_t = z_temps[temp]
             kept_t = torch.exp(-g_sel / temp)
             kept_t[~kept] = 0.0
             t = ((z_t - _ordered_sum(kept_t)) / z_t).clamp(0, 1)
             self._max_tails[temp] = max(self._max_tails[temp], float(t.max()))
-            arr.write(z0, (t * TAIL_MAX).round().cpu().numpy().astype(np.uint16))
+            arr.write(z0, _to_host((t * TAIL_MAX).round(), np.uint16))
         self._written += int(idx.shape[1])
 
     def _result(self) -> RankField:
