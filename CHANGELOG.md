@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 - 2026-12-31
+
+- **labelfield is pinned at v0.1.5 again.** 0.4.0 was released with the development branch's setting and
+  followed labelfield's `dev`, so it installed an older labelfield and could not be installed beside haversack.
+  Use 0.4.1 instead; nothing else differs.
+
 ## 0.4.0 - 2026-12-31
 
 - **Format 0.5: no more false pieces between samples.** A class a voxel does not store reads at the
