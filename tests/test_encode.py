@@ -115,7 +115,7 @@ class TestSlab:
 
     @pytest.mark.parametrize("K,depth,temps,keep", [
         (5, 6, (1.0,), "shell"), (2, 6, (1.0,), "shell"), (12, 4, (1.0, 2.0, 4.0), "shell"),
-        (40, 6, (1.0,), "shell"), (12, 12, (1.0,), "shell"),
+        (40, 6, (1.0,), "shell"), (12, 12, (1.0,), "shell"), (300, 6, (1.0,), "shell"),
         *((K, d, t, "runner-up") for K, d, t in ((5, 6, (1.0,)), (2, 6, (1.0,)), (12, 4, (1.0, 2.0, 4.0)),
                                                        (12, 2, (1.0,)), (40, 6, (1.0,)), (12, 12, (1.0,))))])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
