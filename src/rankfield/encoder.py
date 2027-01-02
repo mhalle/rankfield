@@ -538,7 +538,10 @@ class Encoder(_Stream):
                 parts.append(after.float().max(0).indices[None])    # as the slab's own: ties too
             return torch.cat(parts, 0), int(self._prev_win is not None)
 
-        lg = block.float()
+        # Class planes each in one piece, whatever the caller's layout: what follows goes class by
+        # class, and a transposed input (elements first, as a table of them is) would hand its strides
+        # on to every step. `.to` alone is not enough: with float32 given, it returns the input.
+        lg = block.to(torch.float32, memory_format=torch.contiguous_format).contiguous()
         top0, win = lg.max(0, keepdim=True)     # the winner's index comes free with its value
         first = win[0]
         gaps = top0 - lg                                        # (K, zs, Y, X) >= 0

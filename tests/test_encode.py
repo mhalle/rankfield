@@ -128,6 +128,8 @@ class TestSlab:
         for Y in (2, 24):
             # every class tied with every other: each voxel takes the selection's walk over ties
             fields = logits(K=K, shape=(6, Y, Y), seed=K, noise=0.3), torch.zeros(K, 6, Y, Y)
+            # and classes last in memory, which the encoder copies
+            fields += (fields[0].movedim(0, -1).contiguous().movedim(-1, 0),)
             for lg, slab in ((f.to(dtype), slab) for f in fields for slab in (1, 3)):
                 # finding the contenders is outside the bound: test_contenders counts it
                 with older_writer(keep), LiveBytes(lg) as m:

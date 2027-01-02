@@ -204,3 +204,21 @@ def test_the_selection_is_the_first_of_a_stable_sort(monkeypatch, dev, field, K,
         tied = order.values[N] == order.values[N - 1]
         over, fits = over + int(tied.sum()), fits + int((~tied).sum())
     assert fits if field == "blobby fp16" else over             # the case the field is here for
+
+
+# -- the caller's memory layout -----------------------------------------------------------
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("K,shape", [(20, (5, 7, 9)), (300, (40, 1, 1))])
+def test_a_transposed_input_is_encoded_as_a_contiguous_one(monkeypatch, dev, dtype, K, shape):
+    """The same bytes, and class planes in one piece for the steps that go class by class."""
+    lg = logits(K=K, shape=shape, seed=K, noise=0.3).to(dtype)
+    last = lg.movedim(0, -1).contiguous().to(dev).movedim(-1, 0)
+    assert not last.is_contiguous()
+    whole, seen = enc._ordered_sum, []
+    monkeypatch.setattr(enc, "_ordered_sum",
+                        lambda w: (seen.append(w.is_contiguous()) if len(w) == K else None, whole(w))[1])
+    for kw in ({}, {"slab": 2}, {"tail_temperatures": (1.0, 2.0)}):
+        _same(rf.encode(last, **kw), rf.encode(lg.to(dev), **kw), f"K={K} {kw}")
+    assert seen and all(seen)

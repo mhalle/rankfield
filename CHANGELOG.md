@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Encoding logits that arrive transposed is faster** (elements first and classes last in memory, as a table
+  of per-element logits is), and writes the same bytes: for 24,000 elements of 1,600 classes it took about a
+  quarter longer on a CPU than the same logits with the classes first, and now takes about 5 % longer. Other input is encoded as before.
+
 ## 0.4.2 - 2027-01-01
 
 - **Encoding is faster**, and writes the same bytes: on an A10 by 22 % for the five parts of TotalSegmentator's
