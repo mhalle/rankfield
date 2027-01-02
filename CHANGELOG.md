@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 - 2027-01-01
 
 - **Encoding is faster**, and writes the same bytes: on an A10 by 22 % for the five parts of TotalSegmentator's
   `total` and by 13 % for `total_fast`, one and two CTs. The cells that may hold a contender are found without a
