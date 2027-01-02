@@ -156,6 +156,10 @@ def _keep_runner_up(idx: torch.Tensor, g_sel: torch.Tensor, kept: torch.Tensor, 
     return torch.gather(idx, 0, src), torch.gather(g_sel, 0, src), kept
 
 
+#: :func:`_select` settles the ties at the depth cut in this many parts of a slab, to bound its copies.
+TIE_PARTS = 8
+
+
 def _select(key: torch.Tensor, N: int) -> torch.Tensor:
     """Indices (N, ...) of the N smallest keys along dim 0, choosing the LOWEST class index
     among equal keys at the cut. ``torch.topk`` picks arbitrarily among ties and differently
@@ -163,19 +167,27 @@ def _select(key: torch.Tensor, N: int) -> torch.Tensor:
     (``settle_ties`` orders what was selected; it cannot repair what was selected)."""
     # Memory: ``key`` is (K, slab) float32, the largest plane the encoder holds, and this runs
     # on a 16 GB laptop's GPU beside the network - so no K-sized temporaries beyond topk's
-    # negated key and two bool masks, and the selection is written back into ``key`` (the
-    # caller's throwaway copy). slab_bytes counts all of them.
-    cut = torch.topk(-key, N, dim=0).values[N - 1:N].neg()     # the N-th smallest key
-    chosen = key < cut                                          # always in
-    at = key == cut                                             # the tie at the cut
-    room = (N - chosen.sum(0, dtype=torch.int32)).to(torch.int16)
-    seen = torch.zeros_like(room)
-    for k in range(key.shape[0]):                               # walk the tie in class order
-        seen += at[k]
-        chosen[k] |= at[k] & (seen <= room)                     # its lowest indices
-    del at
-    key.masked_fill_(~chosen, float("inf"))
-    return torch.topk(-key, N, dim=0).indices                   # exactly the chosen N; any order
+    # negated key. What the tie walk copies is taken TIE_PARTS-th of a slab at a time.
+    K = key.shape[0]
+    top = torch.topk(-key, min(N + 1, K), dim=0)               # sorted: the smallest keys first
+    idx = top.indices[:N]
+    if K <= N:
+        return idx
+    # Fewer than N keys are below the N-th smallest, and at least N are at or below it. So the tie
+    # there either fits exactly, and topk's first N ARE the chosen, in whatever order it gave them;
+    # or it overflows, which is when the next key equals it. Only those voxels need the walk.
+    cut = top.values[N - 1].neg().reshape(-1)
+    tied = (top.values[N] == top.values[N - 1]).reshape(-1).nonzero().squeeze(1)
+    del top
+    flat, out = key.reshape(K, -1), idx.reshape(N, -1)
+    for at in tied.split(max(1, -(-flat.shape[1] // TIE_PARTS))):
+        some, c = flat[:, at], cut[at]
+        below, tie = some < c, some == c
+        room = N - below.sum(0, dtype=torch.int32)
+        # in class order, as a running count: a tied class is in while those up to it still fit
+        below |= tie & (tie.cumsum(0, dtype=torch.int32) <= room)
+        out[:, at] = torch.topk(-some.masked_fill_(~below, float("inf")), N, dim=0).indices
+    return idx                                                  # exactly the chosen N; any order
 
 
 def _ordered_sum(w: torch.Tensor) -> torch.Tensor:
@@ -687,7 +699,7 @@ def _select_and_order(gaps, win, winners, K, N, exhaustive, gap_range, big, clip
     key.scatter_(0, win, float("-inf"))                       # the winner, exactly, at any scale
     del win_ext
     idx = _select(key, N)                                     # the N smallest keys, by index on ties
-    ktop = torch.gather(key, 0, idx)                          # (key's unchosen entries are now inf)
+    ktop = torch.gather(key, 0, idx)
     del key
     settle_ties(ktop, idx, N)
     del ktop

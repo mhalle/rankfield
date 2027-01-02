@@ -126,8 +126,9 @@ class TestSlab:
         over a bound that was per voxel only)."""
         N = min(depth, K)
         for Y in (2, 24):
-            lg = logits(K=K, shape=(6, Y, Y), seed=K, noise=0.3).to(dtype)
-            for slab in (1, 3):
+            # every class tied with every other: each voxel takes the selection's walk over ties
+            fields = logits(K=K, shape=(6, Y, Y), seed=K, noise=0.3), torch.zeros(K, 6, Y, Y)
+            for lg, slab in ((f.to(dtype), slab) for f in fields for slab in (1, 3)):
                 # finding the contenders is outside the bound: test_contenders counts it
                 with older_writer(keep), LiveBytes(lg) as m:
                     rf.encode(lg, depth=depth, slab=slab, tail_temperatures=temps)

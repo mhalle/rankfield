@@ -180,3 +180,27 @@ def test_a_depth_past_the_kernels_registers_takes_the_torch_path(monkeypatch, de
     monkeypatch.setattr(kernel, "select", spy)
     code = rf.encode(lg, depth=kernel.NMAX + 1)
     assert spy.n == 0 and code.ranks.shape[0] == kernel.NMAX + 1
+
+
+# -- the selection of the general path, held to its definition ----------------------------
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("field", ["ties", "ties of two values", "blobby fp16"])
+@pytest.mark.parametrize("K", [2, 5, 20, 118, 300])
+@pytest.mark.parametrize("parts", [1, 8, 10**6])
+def test_the_selection_is_the_first_of_a_stable_sort(monkeypatch, dev, field, K, parts):
+    """The N smallest keys, the lowest class first among equals, whatever the ties are split into."""
+    monkeypatch.setattr(enc, "TIE_PARTS", parts)
+    lg = FIELDS[field](K).float()
+    key = lg.max(0, keepdim=True).values - lg
+    order = torch.sort(key, dim=0, stable=True)
+    over = fits = 0
+    for N in sorted({1, 2, 6, K - 1}):
+        if N >= K:
+            continue
+        given = key.to(dev)
+        got = enc._select(given, N).cpu()
+        assert torch.equal(got.sort(0).values, order.indices[:N].sort(0).values), f"{field} K={K} N={N}"
+        tied = order.values[N] == order.values[N - 1]
+        over, fits = over + int(tied.sum()), fits + int((~tied).sum())
+    assert fits if field == "blobby fp16" else over             # the case the field is here for

@@ -6,6 +6,9 @@
   `total` and by 13 % for `total_fast`, one and two CTs. The cells that may hold a contender are found without a
   copy of the volume for each corner, contenders are added in place, a slab's winners are found once, and
   ranks and tails are narrowed to their stored size before they leave the GPU.
+- **Encoding on a CPU is faster when there are many classes**, and writes the same bytes: 1.46 s to 0.87 s for 100,000
+  elements of 1,600 classes, and 1.34 s to 1.09 s for one CT of `total_fast`, 118 classes, on an Apple laptop. The classes a
+  voxel keeps were chosen by a loop over every class; now only voxels with a tie at the last place need more than one sort.
 
 ## 0.4.1 - 2026-12-31
 
